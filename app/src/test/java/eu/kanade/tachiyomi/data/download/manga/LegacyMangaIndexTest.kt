@@ -41,6 +41,15 @@ class LegacyMangaIndexTest {
     }
 
     @Test
+    fun previewsOnlyUnchangedRecordsAndRejectsAmbiguousTitleOwnership() {
+        assertTrue(record.canPreview(gallery, titleIsUnique = true))
+        assertFalse(record.canPreview(gallery.copy(chapterFetchedAt = 301), titleIsUnique = true))
+        assertFalse(record.canPreview(gallery, titleIsUnique = false))
+        val urlVerified = record.copy(folders = mapOf(folderUri to folder.copy(mayMatchByTitle = false)))
+        assertTrue(urlVerified.canPreview(gallery, titleIsUnique = false))
+    }
+
+    @Test
     fun rechecksWhenTheLibraryOrFolderOwnershipChangedOrTheRecordExpired() {
         assertFalse(record.canReuse(gallery.copy(chapterFetchedAt = 301), stamps, 1000))
         assertFalse(record.canReuse(gallery, mapOf(folderUri to folder.copy(lastModified = 401)), 1000))

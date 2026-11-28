@@ -143,6 +143,8 @@ class MangaDownloadCache(
     private var legacyIndexState: LegacyIndexState? = null
     private val legacyIndexWrites = Channel<Unit>(Channel.CONFLATED)
     private val legacyDownloads = ConcurrentHashMap<LegacyMangaKey, CachedLegacyManga>()
+    @Volatile private var legacyPreviews: Map<LegacyMangaKey, CachedLegacyManga> = emptyMap()
+    private var legacyRecordsSinceCheckpoint = 0
     private val legacyLookupRequests = Channel<LegacyMangaKey>(64)
     private val legacyLookupInFlight = ConcurrentHashMap.newKeySet<LegacyMangaKey>()
     private val legacyScanPermit = Semaphore(1)
@@ -418,7 +420,8 @@ class MangaDownloadCache(
     internal fun getCachedDownloadCount(manga: Manga): Int {
         if (manga.url.isBlank()) return 0
         val current = getCurrentChapterNames(manga.source, manga.title, manga.url)
-        val legacy = legacyDownloads[LegacyMangaKey(manga)]?.takeIf {
+        val key = LegacyMangaKey(manga)
+        val legacy = (legacyDownloads[key] ?: legacyPreviews[key])?.takeIf {
             it.title == manga.title && it.originalTitle == manga.ogTitle
         }?.downloads ?: return current.size
         return current.size + legacy.additionalCount(current.mapTo(hashSetOf()) { it.lowercase() })
@@ -452,6 +455,25 @@ class MangaDownloadCache(
         if (request != legacyLibraryRequest) {
             legacyLibraryRequest = request
             legacyLibraryScanJob?.cancel()
+            // Display the last verified counters without touching SAF. Do not use these
+            // provisional records to open files or to claim chapters in the downloader.
+            val titleCounts = mutableMapOf<String, Int>()
+            for (entry in entries.values) {
+                for (title in legacyTitles(entry.manga)) {
+                    titleCounts[title] = (titleCounts[title] ?: 0) + 1
+                }
+            }
+            legacyPreviews = buildMap {
+                val saved = legacyIndexState?.records.orEmpty()
+                for ((key, entry) in entries) {
+                    val record = saved[key] ?: continue
+                    val unique = legacyTitles(entry.manga).all { titleCounts[it] == 1 }
+                    if (record.canPreview(request.getValue(key), unique)) {
+                        put(key, CachedLegacyManga(entry.manga.title, entry.manga.ogTitle, record.restoreDownloads()))
+                    }
+                }
+            }
+            _changes.trySend(Unit)
             val generation = legacyGeneration.get()
             if (entries.isNotEmpty()) {
                 legacyLibraryScanJob = scope.launchIO {
@@ -460,7 +482,7 @@ class MangaDownloadCache(
                             synchronized(this@MangaDownloadCache) {
                                 if (generation == legacyGeneration.get() && legacyLibraryRequest === request) {
                                     legacyMatchesFromLibrary.add(key)
-                                    val previous = legacyDownloads.put(key, entry)
+                                    val previous = legacyDownloads.put(key, entry) ?: legacyPreviews[key]
                                     val showsDownloads = entry.downloads.hasFiles ||
                                         previous?.downloads?.hasFiles == true
                                     if (showsDownloads && previous != entry) legacyLibraryUpdates.trySend(Unit)
@@ -478,6 +500,7 @@ class MangaDownloadCache(
                                 }
                                 legacyMatchesFromLibrary.clear()
                                 legacyMatchesFromLibrary.addAll(scans.keys)
+                                legacyPreviews = emptyMap()
                                 legacyIndexState?.let {
                                     if (it.records.keys.retainAll(scans.keys)) it.dirty = true
                                 }
@@ -497,6 +520,7 @@ class MangaDownloadCache(
             } else {
                 legacyMatchesFromLibrary.forEach(legacyDownloads::remove)
                 legacyMatchesFromLibrary.clear()
+                legacyPreviews = emptyMap()
                 legacyLibraryScanJob = null
                 legacyIndexState?.takeIf { it.records.isNotEmpty() }?.let {
                     it.records.clear()
@@ -512,7 +536,14 @@ class MangaDownloadCache(
         val index = legacyIndexState?.takeIf { it.rootUri == rootUri }
             ?: LegacyIndexState(rootUri).also { legacyIndexState = it }
         val previous = if (record == null) index.records.remove(key) else index.records.put(key, record)
-        if (previous != record) index.dirty = true
+        if (previous != record) {
+            index.dirty = true
+            // Persist partial progress even during a large first-time scan.
+            if (++legacyRecordsSinceCheckpoint >= 32) {
+                legacyRecordsSinceCheckpoint = 0
+                legacyIndexWrites.trySend(Unit)
+            }
+        }
     }
 
     private suspend fun scanLegacyLibrary(
@@ -539,7 +570,8 @@ class MangaDownloadCache(
         }
 
         return buildMap {
-            for ((manga, source, folders) in work) {
+            // Revalidate previously known galleries first, before expensive new scans.
+            for ((manga, source, folders) in work.sortedBy { LegacyMangaKey(it.first) !in existing }) {
                 currentCoroutineContext().ensureActive()
                 val key = LegacyMangaKey(manga)
                 val uniqueFolders = folders.mapNotNullTo(hashSetOf()) {
@@ -712,6 +744,8 @@ class MangaDownloadCache(
     @Synchronized
     fun invalidateCache(keepLegacyDownloads: Boolean = false) {
         legacyGeneration.incrementAndGet()
+        legacyPreviews = emptyMap()
+        legacyRecordsSinceCheckpoint = 0
         if (!keepLegacyDownloads) {
             legacyDownloads.clear()
             legacyMatchesFromLibrary.clear()

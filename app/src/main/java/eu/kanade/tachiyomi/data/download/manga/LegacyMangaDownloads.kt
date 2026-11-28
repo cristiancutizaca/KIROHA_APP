@@ -2,6 +2,8 @@ package eu.kanade.tachiyomi.data.download.manga
 
 import android.content.Context
 import android.net.Uri
+import android.provider.DocumentsContract
+import android.provider.DocumentsContract.Document
 import android.util.Xml
 import androidx.core.net.toUri
 import com.hippo.unifile.UniFile
@@ -158,6 +160,9 @@ internal class LegacyMangaDownloadScanner(
         return try {
             when {
                 file.isDirectory -> {
+                    if (file.uri.scheme == "content") {
+                        readDocumentDirectory(file.uri, scanContext)?.let { return it.links }
+                    }
                     val children = file.listFiles().orEmpty()
                     if (children.none { it.isFile && isImage(it.name) && it.length() > 0 }) return null
                     children.firstOrNull { it.name.equals("ComicInfo.xml", true) }
@@ -178,6 +183,61 @@ internal class LegacyMangaDownloadScanner(
 
                 else -> readDocumentArchive(file, scanContext)
             }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private data class DirectoryMetadata(val links: Set<WebUrl>?)
+
+    // SAF's per-file isFile/name/length calls can each query the provider.
+    // Fetch the required columns together; providers lacking them use the old path.
+    private fun readDocumentDirectory(uri: Uri, scanContext: CoroutineContext): DirectoryMetadata? {
+        if (!DocumentsContract.isTreeUri(uri)) return null
+        return try {
+            val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(
+                uri,
+                DocumentsContract.getDocumentId(uri),
+            )
+            val resolver = context.contentResolver
+            var hasImage = false
+            var unknownImageSize = false
+            var metadataUri: Uri? = null
+            val columns = arrayOf(
+                Document.COLUMN_DOCUMENT_ID,
+                Document.COLUMN_DISPLAY_NAME,
+                Document.COLUMN_MIME_TYPE,
+                Document.COLUMN_SIZE,
+            )
+            resolver.query(childrenUri, columns, null, null, null)?.use { cursor ->
+                val id = cursor.getColumnIndex(Document.COLUMN_DOCUMENT_ID)
+                val name = cursor.getColumnIndex(Document.COLUMN_DISPLAY_NAME)
+                val mime = cursor.getColumnIndex(Document.COLUMN_MIME_TYPE)
+                val size = cursor.getColumnIndex(Document.COLUMN_SIZE)
+                if (minOf(id, name, mime, size) < 0) return null
+                while (cursor.moveToNext()) {
+                    scanContext.ensureActive()
+                    if (cursor.isNull(name) || cursor.isNull(mime)) return null
+                    if (cursor.getString(mime) == Document.MIME_TYPE_DIR) continue
+                    val filename = cursor.getString(name)
+                    if (isImage(filename)) {
+                        if (cursor.isNull(size)) {
+                            unknownImageSize = true
+                        } else if (cursor.getLong(size) > 0) {
+                            hasImage = true
+                        }
+                    }
+                    if (metadataUri == null && filename.equals("ComicInfo.xml", true)) {
+                        if (cursor.isNull(id)) return null
+                        metadataUri = DocumentsContract.buildDocumentUriUsingTree(uri, cursor.getString(id))
+                    }
+                }
+            } ?: return null
+            if (!hasImage) return if (unknownImageSize) null else DirectoryMetadata(null)
+            val links = metadataUri?.let { resolver.openInputStream(it)?.use(::readComicInfo) }.orEmpty()
+            DirectoryMetadata(links)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {

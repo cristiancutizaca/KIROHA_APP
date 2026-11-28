@@ -15,11 +15,17 @@ import kotlin.time.Duration.Companion.hours
 
 /** Stores verified legacy matches in app-private storage for the configured download directory. */
 internal class LegacyMangaIndex(private val context: Context) {
-    private val file = AtomicFile(File(context.cacheDir, "legacy_manga_index_v1"))
+    private val file = AtomicFile(File(context.filesDir, "legacy_manga_index_v1"))
+    private val oldCacheFile = AtomicFile(File(context.cacheDir, "legacy_manga_index_v1"))
 
     fun read(rootUri: String): Map<Key, Record> {
         return try {
-            val snapshot = file.openRead().use { ProtoBuf.decodeFromByteArray<Snapshot>(it.readBytes()) }
+            val snapshot = try {
+                readSnapshot(file)
+            } catch (_: FileNotFoundException) {
+                // Upgrade existing installations without losing their verified matches.
+                readSnapshot(oldCacheFile).also { write(it.rootUri, it.records) }
+            }
             if (snapshot.rootUri == rootUri) snapshot.records else emptyMap()
         } catch (_: FileNotFoundException) {
             emptyMap()
@@ -29,6 +35,9 @@ internal class LegacyMangaIndex(private val context: Context) {
         }
     }
 
+    private fun readSnapshot(source: AtomicFile): Snapshot =
+        source.openRead().use { ProtoBuf.decodeFromByteArray<Snapshot>(it.readBytes()) }
+
     fun write(rootUri: String, records: Map<Key, Record>) {
         try {
             val bytes = ProtoBuf.encodeToByteArray(Snapshot(rootUri, records))
@@ -36,6 +45,7 @@ internal class LegacyMangaIndex(private val context: Context) {
             try {
                 stream.write(bytes)
                 file.finishWrite(stream)
+                oldCacheFile.delete()
             } catch (failure: Throwable) {
                 file.failWrite(stream)
                 throw failure
@@ -77,6 +87,10 @@ internal class LegacyMangaIndex(private val context: Context) {
             return libraryEntry == entry && folders == currentFolders &&
                 now - verifiedAt in 0..RECHECK_INTERVAL.inWholeMilliseconds
         }
+
+        // Only for immediate UI counters. Actual file access still requires verification.
+        fun canPreview(entry: LibraryEntry, titleIsUnique: Boolean): Boolean =
+            libraryEntry == entry && (titleIsUnique || folders.values.none { it.mayMatchByTitle })
 
         fun restoreDownloads(): LegacyMangaDownloads = LegacyMangaDownloads(chapterUrls, files, unmatchedCount)
 
