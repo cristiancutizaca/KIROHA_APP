@@ -131,12 +131,15 @@ class MangaDownloadProvider(
         DiskUtil.buildValidFilename(title, disallowNonAscii = true).lowercase(),
     )
 
-    @Synchronized
     internal fun findLegacyMangaFolders(root: UniFile, manga: Manga, source: MangaSource): List<UniFile> {
         val rootUri = root.uri.toString()
-        val folderIndex = legacyFolderIndex
-        val index = folderIndex.bySource[source.id]?.takeIf { it.rootUri == rootUri }
-            ?: indexLegacyMangaFolders(root, source, folderIndex).also { folderIndex.bySource[source.id] = it }
+        // Already indexed sources should not wait behind a slow SAF scan of another source.
+        val index = legacyFolderIndex.bySource[source.id]?.takeIf { it.rootUri == rootUri }
+            ?: synchronized(this) {
+                val folderIndex = legacyFolderIndex
+                folderIndex.bySource[source.id]?.takeIf { it.rootUri == rootUri }
+                    ?: indexLegacyMangaFolders(root, source, folderIndex).also { folderIndex.bySource[source.id] = it }
+            }
         val titles = legacyTitleNames(manga.title) + legacyTitleNames(manga.ogTitle)
         return titles.flatMap { index.galleries[it].orEmpty() }.distinctBy { it.uri }
     }
