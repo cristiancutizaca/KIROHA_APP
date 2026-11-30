@@ -971,7 +971,9 @@ class MangaViewModel(
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
                 logcat(LogPriority.ERROR, e)
-                snackbarHostState.showSnackbar(message = with(context) { e.formattedMessage })
+                viewModelScope.launch {
+                    snackbarHostState.showSnackbar(message = with(context) { e.formattedMessage })
+                }
                 return@launchNonCancellable
             } finally {
                 if (pendingIds.isNotEmpty()) {
