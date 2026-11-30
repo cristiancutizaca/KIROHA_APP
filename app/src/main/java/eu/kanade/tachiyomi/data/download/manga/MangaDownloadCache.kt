@@ -363,16 +363,18 @@ class MangaDownloadCache(
     ): CachedLegacyManga = legacyScanPermit.withPermit {
         val root = storageManager.getDownloadsDirectory()
         val folders = root?.let { provider.findLegacyMangaFolders(it, manga, source) }.orEmpty()
+        val knownChapters = chapterRepository.getChapterByMangaId(manga.id)
         if (root == null || folders.isEmpty()) {
-            val checked = setOfNotNull(openedChapter?.url)
+            // Record every known chapter, not just the requested one. Otherwise
+            // the chapter screen repeatedly queues the same negative legacy scan.
+            val checked = knownChapters.mapTo(mutableSetOf()) { it.url }
+            openedChapter?.let { checked.add(it.url) }
             return@withPermit CachedLegacyManga(
                 manga.title,
                 manga.ogTitle,
                 LegacyMangaDownloads(checked, emptyMap(), 0),
             )
         }
-
-        val knownChapters = chapterRepository.getChapterByMangaId(manga.id)
         val chapters = if (openedChapter == null || knownChapters.any { it.url == openedChapter.url }) {
             knownChapters
         } else {
