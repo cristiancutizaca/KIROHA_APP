@@ -64,6 +64,7 @@ import eu.kanade.tachiyomi.util.system.toast
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.catch
@@ -289,8 +290,10 @@ class MangaViewModel(
 
             // Fetch info-chapters when needed
             if (viewModelScope.isActive) {
-                if (needRefreshInfo || needRefreshChapter) {
-                    fetchMangaAndChaptersFromSource()
+                coroutineScope {
+                    // Publish chapter rows independently of slow metadata requests.
+                    if (needRefreshInfo) launch { fetchMangaFromSource() }
+                    if (needRefreshChapter) fetchChaptersFromSource()
                 }
             }
 
@@ -425,6 +428,7 @@ class MangaViewModel(
                 }
             }
         } catch (e: Throwable) {
+            if (e is CancellationException) throw e
             if (e is HttpException && e.code == 103) return
             val message = if (e is NoChaptersException || e is UnsupportedOperationException) {
                 context.stringResource(MR.strings.no_chapters_error)
@@ -460,6 +464,7 @@ class MangaViewModel(
         } catch (e: UnsupportedOperationException) {
             // Ignore if source does not implement/support mangaDetailsRequest
         } catch (e: Throwable) {
+            if (e is CancellationException) throw e
             // Ignore early hints "errors" that aren't handled by OkHttp
             if (e is HttpException && e.code == 103) return
 
@@ -851,6 +856,7 @@ class MangaViewModel(
                 }
             }
         } catch (e: Throwable) {
+            if (e is CancellationException) throw e
             val message = if (e is NoChaptersException || e is UnsupportedOperationException) {
                 context.stringResource(MR.strings.no_chapters_error)
             } else {
@@ -947,13 +953,30 @@ class MangaViewModel(
         startNow: Boolean,
     ) {
         val successState = successState ?: return
+        val requested = if (startNow) chapters else chapters.filterNot { it.id in successState.pendingDownloadIds }
+        if (requested.isEmpty()) return
+        val pendingIds = if (startNow) emptySet() else requested.mapTo(mutableSetOf()) { it.id }
+        if (pendingIds.isNotEmpty()) {
+            updateSuccessState { it.copy(pendingDownloadIds = it.pendingDownloadIds + pendingIds) }
+        }
 
         viewModelScope.launchNonCancellable {
-            if (startNow) {
-                val chapterId = chapters.singleOrNull()?.id ?: return@launchNonCancellable
-                downloadManager.startDownloadNow(chapterId)
-            } else {
-                downloadChapters(chapters)
+            try {
+                if (startNow) {
+                    val chapterId = requested.singleOrNull()?.id ?: return@launchNonCancellable
+                    downloadManager.startDownloadNow(chapterId)
+                } else {
+                    downloadChapters(requested)
+                }
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                logcat(LogPriority.ERROR, e)
+                snackbarHostState.showSnackbar(message = with(context) { e.formattedMessage })
+                return@launchNonCancellable
+            } finally {
+                if (pendingIds.isNotEmpty()) {
+                    updateSuccessState { it.copy(pendingDownloadIds = it.pendingDownloadIds - pendingIds) }
+                }
             }
 
             if (!isFavorited && !successState.hasPromptedToAddBefore) {
@@ -1104,9 +1127,7 @@ class MangaViewModel(
         // SAF directory checks and synchronous queue persistence can take seconds.
         // Never do them on the UI thread: the first tap must not freeze or get lost.
         withIOContext {
-            // A newly opened screen can be used before the saved queue is restored.
-            // Wait to avoid racing restoration or treating pending chapters as new.
-            downloadManager.awaitQueueRestoration()
+            // Restoration and duplicate checks are centralized in the manager.
             downloadManager.downloadChapters(manga, chapters)
         }
         toggleAllSelection(false)
@@ -1465,6 +1486,7 @@ class MangaViewModel(
             val isRefreshingData: Boolean = false,
             val dialog: Dialog? = null,
             val hasPromptedToAddBefore: Boolean = false,
+            val pendingDownloadIds: Set<Long> = emptySet(),
             // KMK -->
             val isRelatedMangasFetched: Boolean? = null,
             val relatedMangaCollection: List<RelatedManga>? = null,
