@@ -153,7 +153,10 @@ class MangaDownloadManager(
         if (chapters.isEmpty()) return
         val source = sourceManager.get(manga.source) as? HttpSource ?: return
         withContext(Dispatchers.IO) {
-            val missing = chapters.filter { cache.resolveChapterFile(manga, it, source) == null }
+            val queuedIds = queueState.value.mapTo(hashSetOf()) { it.chapter.id }
+            val missing = chapters.filter {
+                it.id !in queuedIds && cache.resolveChapterFile(manga, it, source) == null
+            }
             downloader.queueChapters(manga, missing, autoStart)
         }
     }
