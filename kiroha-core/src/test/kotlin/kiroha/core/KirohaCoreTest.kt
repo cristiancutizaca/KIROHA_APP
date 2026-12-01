@@ -166,6 +166,24 @@ class KirohaCoreTest {
     }
 
     @Test
+    fun `page numbered pagination keeps going after duplicate and empty pages`() {
+        val deduplicator = PageDeduplicator<String>(canonicalKey = { it })
+        val first = deduplicator.acceptPage(1L, listOf("A", "B"), true)
+        val repeated = deduplicator.acceptPage(2L, listOf("A", "B"), true)
+        val empty = deduplicator.acceptPage(3L, emptyList(), true)
+        val last = deduplicator.acceptPage(4L, listOf("B", "C"), false)
+
+        assertTrue(repeated.items.isEmpty() && repeated.hasNext)
+        assertTrue(empty.items.isEmpty() && empty.hasNext)
+        assertEquals(listOf("A", "B", "C"), first.items + last.items)
+        assertFalse(last.hasNext)
+        // Retrying from the failed append must preserve earlier accepted URLs.
+        deduplicator.acceptPage(2L, listOf("A", "B"), true)
+        deduplicator.acceptPage(3L, emptyList(), true)
+        assertEquals(listOf("C"), deduplicator.acceptPage(4L, listOf("B", "C"), false).items)
+    }
+
+    @Test
     fun `pagination retry does not erase a loaded page as duplicate`() {
         val deduplicator = PageDeduplicator<String>(canonicalKey = { it })
         val first = deduplicator.acceptPage(1L, listOf("2026-A", "2025-B"), true)
