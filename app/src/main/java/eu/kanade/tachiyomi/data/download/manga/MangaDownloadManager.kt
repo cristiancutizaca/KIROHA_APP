@@ -19,6 +19,8 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.flow.onStart
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import logcat.LogPriority
 import tachiyomi.core.common.i18n.stringResource
@@ -56,6 +58,7 @@ class MangaDownloadManager(
 ) {
 
     private val scope = CoroutineScope(Dispatchers.IO)
+    private val enqueueMutex = Mutex()
 
     val isRunning: Boolean
         get() = downloader.isRunning
@@ -151,10 +154,21 @@ class MangaDownloadManager(
 
     suspend fun downloadChapters(manga: Manga, chapters: List<Chapter>, autoStart: Boolean = true) {
         if (chapters.isEmpty()) return
-        val source = sourceManager.get(manga.source) as? HttpSource ?: return
         withContext(Dispatchers.IO) {
-            val missing = chapters.filter { cache.resolveChapterFile(manga, it, source) == null }
-            downloader.queueChapters(manga, missing, autoStart)
+            downloader.awaitRestoration()
+            enqueueMutex.withLock {
+                val source = sourceManager.get(manga.source) as? HttpSource ?: return@withLock
+                val queuedIds = queueState.value.mapTo(hashSetOf()) { it.chapter.id }
+                val missing = chapters.distinctBy { it.id }
+                    .filterNot { it.id in queuedIds }
+                    .filter { cache.resolveChapterFile(manga, it, source) == null }
+                downloader.queueChapters(manga, missing, autoStart)
+                // A repeated request can arrive while a previous worker is finishing.
+                // Keep an existing queue runnable, but respect an explicit pause.
+                if (autoStart && !downloader.isPaused && !downloader.isRunning && queueState.value.isNotEmpty()) {
+                    MangaDownloadJob.start(context)
+                }
+            }
         }
     }
 

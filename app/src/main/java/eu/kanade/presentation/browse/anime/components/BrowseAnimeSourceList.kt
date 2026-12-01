@@ -13,6 +13,7 @@ import androidx.compose.ui.unit.dp
 import androidx.paging.LoadState
 import androidx.paging.compose.LazyPagingItems
 import eu.kanade.presentation.browse.BrowseSourceLoadingItem
+import eu.kanade.presentation.browse.BrowseSourceRetryItem
 import eu.kanade.presentation.browse.InLibraryBadge
 import eu.kanade.presentation.library.components.CommonEntryItemDefaults
 import eu.kanade.presentation.library.components.EntryListItem
@@ -72,6 +73,8 @@ fun BrowseAnimeSourceList(
                     animeList.loadState.append is LoadState.Loading
                 ) {
                     BrowseSourceLoadingItem()
+                } else if (animeList.loadState.append is LoadState.Error) {
+                    BrowseSourceRetryItem(onRetry = animeList::retry)
                 }
             }
         }

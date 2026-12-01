@@ -69,7 +69,7 @@ import tachiyomi.domain.track.manga.interactor.GetMangaTracks
 import tachiyomi.i18n.MR
 import tachiyomi.i18n.aniyomi.AYMR
 import java.io.File
-import java.util.Locale
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.time.Duration.Companion.seconds
 
 /**
@@ -111,6 +111,7 @@ class MangaDownloader(
      * The throttler used to control the download speed.
      */
     private val throttler = Throttler()
+    private val activePageSlots = AtomicInteger(0)
     private var downloaderJob: Job? = null
 
     /**
@@ -440,26 +441,28 @@ class MangaDownloader(
             // A few chapters can fetch many pages concurrently; throttle per chapter
             // when the OS reports a hot device instead of multiplying socket load.
             var lastNotificationAt = 0L
+            val digits = pageList.size.toString().length.coerceAtLeast(3)
             pageList.asFlow()
-                .flatMapMerge(concurrency = if (thermalChapterLimit() <= 2) 1 else 2) { page ->
+                .flatMapMerge(concurrency = 2) { page ->
                     flow {
-                        // Keep completed images offline: do not call the extension
-                        // for image URLs that already exist in the restored temp folder.
-                        val digits = pageList.size.toString().length.coerceAtLeast(3)
-                        val prefix = "%0${digits}d".format(Locale.ENGLISH, page.number)
-                        val alreadySaved = existingImages[prefix]?.any {
-                            isDownloadedPageImage(it.name.orEmpty(), prefix)
-                        } == true
-                        if (!alreadySaved && page.imageUrl.isNullOrEmpty()) {
-                            page.status = Page.State.LOAD_PAGE
-                            try {
-                                page.imageUrl = download.source.getImageUrl(page)
-                            } catch (e: Throwable) {
-                                page.status = Page.State.ERROR
+                        withThermalPageSlot {
+                            // Keep completed images offline: no extension lookup for saved pages.
+                            val prefix = page.number.toString().padStart(digits, '0')
+                            val alreadySaved = existingImages[prefix]?.any {
+                                isDownloadedPageImage(it.name.orEmpty(), prefix)
+                            } == true
+                            if (!alreadySaved && page.imageUrl.isNullOrEmpty()) {
+                                page.status = Page.State.LOAD_PAGE
+                                try {
+                                    page.imageUrl = download.source.getImageUrl(page)
+                                } catch (e: Throwable) {
+                                    if (e is CancellationException) throw e
+                                    page.status = Page.State.ERROR
+                                }
                             }
-                        }
 
-                        withIOContext { getOrDownloadImage(page, download, tmpDir, dataSaver, existingImages) }
+                            getOrDownloadImage(page, download, tmpDir, dataSaver, existingImages, prefix)
+                        }
                         emit(page)
                     }.flowOn(Dispatchers.IO)
                 }
@@ -520,9 +523,8 @@ class MangaDownloader(
         tmpDir: UniFile,
         dataSaver: DataSaver,
         existingImages: Map<String, List<UniFile>>,
+        filename: String,
     ) {
-        val digitCount = (download.pages?.size ?: 0).toString().length.coerceAtLeast(3)
-        val filename = "%0${digitCount}d".format(Locale.ENGLISH, page.number)
 
         // An indexed lookup avoids scanning the SAF folder again for each page.
         val imageFile = existingImages[filename]?.firstOrNull {
@@ -548,7 +550,7 @@ class MangaDownloader(
             }
 
             // When the page is ready, set page path, progress (just in case) and status
-            splitTallImageIfNeeded(page, tmpDir)
+            splitTallImageIfNeeded(tmpDir, file, filename)
             page.uri = file.uri
             page.progress = 100
             page.status = Page.State.READY
@@ -632,7 +634,7 @@ class MangaDownloader(
                 input.copyTo(output)
             }
         }
-        val extension = ImageUtil.findImageType(cacheFile.inputStream()) ?: return tmpFile
+        val extension = cacheFile.inputStream().use { ImageUtil.findImageType(it) } ?: return tmpFile
         tmpFile.renameTo("$filename.${extension.extension}")
         cacheFile.delete()
         return tmpFile
@@ -650,22 +652,13 @@ class MangaDownloader(
         return ImageUtil.getExtensionFromMimeType(mime) { file.openInputStream() }
     }
 
-    private fun splitTallImageIfNeeded(page: Page, tmpDir: UniFile) {
+    private fun splitTallImageIfNeeded(tmpDir: UniFile, imageFile: UniFile, filenamePrefix: String) {
         if (!downloadPreferences.splitTallImages.get()) return
+        // The exact file is already known. Never enumerate the entire SAF folder per page.
+        if (imageFile.name.orEmpty().startsWith("${filenamePrefix}__")) return
 
         try {
-            val filenamePrefix = "%03d".format(Locale.ENGLISH, page.number)
-            val imageFile = tmpDir.listFiles()?.firstOrNull { it.name.orEmpty().startsWith(filenamePrefix) }
-                ?: error(context.stringResource(MR.strings.download_notifier_split_page_not_found, page.number))
-
-            // If the original page was previously split, then skip
-            if (imageFile.name.orEmpty().startsWith("${filenamePrefix}__")) return
-
-            ImageUtil.splitTallImage(
-                tmpDir,
-                imageFile,
-                filenamePrefix,
-            )
+            ImageUtil.splitTallImage(tmpDir, imageFile, filenamePrefix)
         } catch (e: Exception) {
             logcat(LogPriority.ERROR, e) { "Failed to split downloaded image" }
         }
@@ -855,6 +848,39 @@ class MangaDownloader(
         }
     }
 
+    // A shared page budget across all chapters, checked before every new page.
+    // Existing transfers finish naturally instead of being cancelled and restarted.
+    private suspend fun withThermalPageSlot(action: suspend () -> Unit) {
+        while (true) {
+            val status = thermalStatus()
+            val limit = when {
+                status >= PowerManager.THERMAL_STATUS_CRITICAL -> 0
+                status >= PowerManager.THERMAL_STATUS_MODERATE -> 1
+                else -> MAX_CONCURRENT_PAGES
+            }
+            val active = activePageSlots.get()
+            if (active < limit && activePageSlots.compareAndSet(active, active + 1)) break
+            delay(if (limit == 0) 5_000L else 250L)
+        }
+        try {
+            if (thermalStatus() >= PowerManager.THERMAL_STATUS_SEVERE) {
+                delay(1.seconds)
+            }
+            while (thermalStatus() >= PowerManager.THERMAL_STATUS_CRITICAL) {
+                delay(5.seconds)
+            }
+            action()
+        } finally {
+            activePageSlots.decrementAndGet()
+        }
+    }
+
+    private fun thermalStatus(): Int {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return PowerManager.THERMAL_STATUS_NONE
+        return context.getSystemService(PowerManager::class.java)?.currentThermalStatus
+            ?: PowerManager.THERMAL_STATUS_NONE
+    }
+
     private fun thermalChapterLimit(): Int {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return 5
         val powerManager = context.getSystemService(PowerManager::class.java) ?: return 5
@@ -867,6 +893,7 @@ class MangaDownloader(
 
     companion object {
         private const val MAX_CONCURRENT_CHAPTERS = 2
+        private const val MAX_CONCURRENT_PAGES = 2
         private const val PROGRESS_NOTIFICATION_INTERVAL_MS = 1_000L
         const val TMP_DIR_SUFFIX = "_tmp"
         const val WARNING_NOTIF_TIMEOUT_MS = 30_000L
