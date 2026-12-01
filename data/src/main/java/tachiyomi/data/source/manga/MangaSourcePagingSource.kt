@@ -1,10 +1,12 @@
 package tachiyomi.data.source.manga
 
+import android.util.Log
 import androidx.paging.PagingState
 import eu.kanade.tachiyomi.source.CatalogueSource
 import eu.kanade.tachiyomi.source.model.FilterList
 import eu.kanade.tachiyomi.source.model.MangasPage
 import eu.kanade.tachiyomi.source.model.SManga
+import kiroha.core.PageDeduplicator
 import kotlinx.coroutines.CancellationException
 import tachiyomi.core.common.util.lang.withIOContext
 import tachiyomi.domain.source.manga.repository.SourcePagingSourceType
@@ -45,34 +47,55 @@ abstract class SourcePagingSource(
     protected val source: CatalogueSource,
 ) : SourcePagingSourceType() {
 
-    private val seenManga = hashSetOf<String>()
+    private val pageDeduplicator = PageDeduplicator<SManga>(canonicalKey = { it.url })
 
     abstract suspend fun requestNextPage(currentPage: Int): MangasPage
 
     override suspend fun load(params: LoadParams<Long>): LoadResult<Long, SManga> {
-        val page = params.key ?: 1L
+        var page = params.key ?: 1L
+        var emptyPages = 0
 
-        return try {
-            val response = withIOContext {
-                requestNextPage(page.toInt())
-                    .takeIf { it.mangas.isNotEmpty() }
-                    ?: throw MangaSourceNoResultsException()
+        try {
+            while (true) {
+                val response = withIOContext { requestNextPage(page.toInt()) }
+                val filtered = pageDeduplicator.acceptPage(page, response.mangas, response.hasNextPage)
+                Log.d(
+                    "KirohaPaging",
+                    "type=manga source=${source.id} page=$page received=${response.mangas.size} " +
+                        "unique=${filtered.items.size} duplicates=${filtered.duplicatesRemoved} next=${response.hasNextPage}",
+                )
+
+                if (filtered.items.isNotEmpty() || !response.hasNextPage) {
+                    if (params.key == null && filtered.items.isEmpty() && !response.hasNextPage) {
+                        return LoadResult.Error(MangaSourceNoResultsException())
+                    }
+                    return LoadResult.Page(
+                        data = filtered.items,
+                        prevKey = null,
+                        nextKey = if (response.hasNextPage) page + 1 else null,
+                    )
+                }
+
+                // Empty and duplicate-only intermediate pages are not the end.
+                // Keep requesting sequentially, but bound work for broken extensions.
+                emptyPages++
+                if (emptyPages >= MAX_CONSECUTIVE_EMPTY_SOURCE_PAGES) {
+                    return LoadResult.Error(
+                        IllegalStateException("Source ${source.id} returned $emptyPages pages without new items"),
+                    )
+                }
+                page++
             }
-
-            // Keep the exact order returned by the extension, de-duplicating
-            // by its URL just as Mihon does.
-            val manga = response.mangas.filter { seenManga.add(it.url) }
-
-            LoadResult.Page(
-                data = manga,
-                prevKey = null,
-                nextKey = if (response.hasNextPage) page + 1 else null,
-            )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            LoadResult.Error(e)
+            Log.e("KirohaPaging", "type=manga source=${source.id} page=$page load failed", e)
+            return LoadResult.Error(e)
         }
+    }
+
+    private companion object {
+        const val MAX_CONSECUTIVE_EMPTY_SOURCE_PAGES = 12
     }
 
     override fun getRefreshKey(state: PagingState<Long, SManga>): Long? {
