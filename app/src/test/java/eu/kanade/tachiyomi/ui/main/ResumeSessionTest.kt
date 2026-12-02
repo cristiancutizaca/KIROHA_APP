@@ -53,6 +53,24 @@ class ResumeSessionTest {
     }
 
     @Test
+    fun keepsSourceParentAndActiveQueryWhileReadingManga() {
+        val main = ResumeSession.MainPosition(
+            tab = "BROWSE",
+            mangaId = 18,
+            mangaFromSource = true,
+            sourceId = 42,
+            sourceQuery = "fantasia",
+        )
+        ResumeSession(context).apply {
+            saveMain(main)
+            saveReader(ResumeSession.ReaderPosition(18, 25, 7))
+        }
+        val restarted = ResumeSession(context)
+        assertEquals(main, restarted.mainPosition())
+        assertEquals(ResumeSession.ReaderPosition(18, 25, 7), restarted.readerPosition())
+    }
+
+    @Test
     fun keepsTheMostRecentMainScreenInsteadOfReopeningAnOldReader() {
         val initial = ResumeSession(context)
         initial.saveReader(ResumeSession.ReaderPosition(18, 25, 7))

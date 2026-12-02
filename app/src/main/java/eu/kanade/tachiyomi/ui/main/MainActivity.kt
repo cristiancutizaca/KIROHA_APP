@@ -680,7 +680,12 @@ class MainActivity : BaseActivity() {
             if (manga != null && chapter != null && chapter.mangaId == manga.id &&
                 !getMangaIncognitoState.await(manga.source)
             ) {
-                navigator.push(MangaScreen(manga.id))
+                val fromSource = position?.mangaId == manga.id && position.mangaFromSource &&
+                    position.sourceId == manga.source
+                if (fromSource) {
+                    navigator.push(BrowseMangaSourceScreen(manga.source, position?.sourceQuery))
+                }
+                navigator.push(MangaScreen(manga.id, fromSource = fromSource))
                 startActivity(ReaderActivity.newIntent(this, manga.id, chapter.id, reader.page))
                 return
             }
@@ -690,6 +695,9 @@ class MainActivity : BaseActivity() {
         val manga = position?.mangaId?.let { graph.getManga.await(it) }
         val sourceId = position?.sourceId
         if (manga != null && !getMangaIncognitoState.await(manga.source)) {
+            if (position.mangaFromSource && sourceId == manga.source) {
+                navigator.push(BrowseMangaSourceScreen(sourceId, position.sourceQuery))
+            }
             navigator.push(MangaScreen(manga.id, fromSource = position.mangaFromSource))
         } else if (sourceId != null && !getMangaIncognitoState.await(sourceId)) {
             navigator.push(BrowseMangaSourceScreen(sourceId, position.sourceQuery))
@@ -708,7 +716,15 @@ class MainActivity : BaseActivity() {
             is MangaScreen -> {
                 val source = screen.loadedSourceId
                 if (source != null && !getMangaIncognitoState.await(source)) {
-                    ResumeSession.MainPosition(tab, mangaId = screen.mangaId, mangaFromSource = screen.fromSource)
+                    val parent = (navigator?.items?.dropLast(1)?.lastOrNull() as? BrowseMangaSourceScreen)
+                        ?.takeIf { screen.fromSource && it.sourceId == source }
+                    ResumeSession.MainPosition(
+                        tab,
+                        mangaId = screen.mangaId,
+                        mangaFromSource = screen.fromSource,
+                        sourceId = parent?.sourceId,
+                        sourceQuery = parent?.activeListingQuery,
+                    )
                 } else {
                     ResumeSession.MainPosition(tab)
                 }
@@ -718,7 +734,7 @@ class MainActivity : BaseActivity() {
                 if (getMangaIncognitoState.await(screen.sourceId)) {
                     ResumeSession.MainPosition(tab)
                 } else {
-                    ResumeSession.MainPosition(tab, sourceId = screen.sourceId, sourceQuery = screen.listingQuery)
+                    ResumeSession.MainPosition(tab, sourceId = screen.sourceId, sourceQuery = screen.activeListingQuery)
                 }
             }
 

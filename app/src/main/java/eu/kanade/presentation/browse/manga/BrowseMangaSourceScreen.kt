@@ -2,7 +2,9 @@ package eu.kanade.presentation.browse.manga
 
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
@@ -52,13 +54,11 @@ fun BrowseSourceContent(
     onLocalSourceHelpClick: () -> Unit,
     onMangaClick: (Manga) -> Unit,
     onMangaLongClick: (Manga) -> Unit,
+    gridState: LazyGridState = rememberLazyGridState(),
+    listState: LazyListState = rememberLazyListState(),
 ) {
     val context = LocalContext.current
-    // Keep both layouts' positions alive while toggling between list and grid.
-    // These states are saveable across Activity recreation while this screen
-    // remains on the navigation stack.
-    val gridState = rememberLazyGridState()
-    val listState = rememberLazyListState()
+    // The source screen supplies states owned by its navigation entry.
 
     // Respect the extension's original pagination order. Re-sorting only the
     // currently loaded pages caused years to jump as more results arrived.
@@ -144,6 +144,7 @@ fun BrowseSourceContent(
             BrowseMangaSourceComfortableGrid(
                 mangaList = mangaList,
                 columns = columns,
+                gridState = gridState,
                 contentPadding = contentPadding,
                 onMangaClick = onMangaClick,
                 onMangaLongClick = onMangaLongClick,

@@ -298,7 +298,10 @@ class BrowseAnimeSourceViewModel(
     }
 
     fun setListing(listing: Listing) {
-        state.update { it.copy(listing = listing, toolbarQuery = null) }
+        state.update {
+            if (it.listing == listing) it.copy(toolbarQuery = null)
+            else it.copy(listing = listing, toolbarQuery = null, searchGeneration = it.searchGeneration + 1)
+        }
         persistBrowseQuery()
     }
 
@@ -402,6 +405,7 @@ class BrowseAnimeSourceViewModel(
                 filters = defaultFilters,
                 listing = listing,
                 toolbarQuery = listing.query,
+                searchGeneration = it.searchGeneration + 1,
             )
         }
         persistBrowseQuery()

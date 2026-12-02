@@ -22,6 +22,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -38,6 +39,8 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner
+import cafe.adriel.voyager.core.model.rememberScreenModel
 import cafe.adriel.voyager.navigator.LocalNavigator
 import cafe.adriel.voyager.navigator.currentOrThrow
 import dev.zacsweers.metrox.viewmodel.assistedMetroViewModel
@@ -54,6 +57,7 @@ import eu.kanade.presentation.util.AssistContentScreen
 import eu.kanade.presentation.util.Screen
 import eu.kanade.tachiyomi.animesource.online.AnimeHttpSource
 import eu.kanade.tachiyomi.BuildConfig
+import eu.kanade.tachiyomi.ui.browse.BrowseSourceViewModelStore
 import eu.kanade.tachiyomi.core.common.Constants
 import eu.kanade.tachiyomi.ui.browse.anime.extension.details.AnimeSourcePreferencesScreen
 import eu.kanade.tachiyomi.ui.browse.anime.migration.anime.season.MigrateSeasonSelectScreen
@@ -99,6 +103,15 @@ data class BrowseAnimeSourceScreen(
             return
         }
 
+        // Keep the pager and filters alive while a detail screen or reader covers this screen.
+        val owner = rememberScreenModel { BrowseSourceViewModelStore() }
+        CompositionLocalProvider(LocalViewModelStoreOwner provides owner) {
+            BrowseContent(owner)
+        }
+    }
+
+    @Composable
+    private fun BrowseContent(owner: BrowseSourceViewModelStore) {
         val viewModel =
             assistedMetroViewModel<BrowseAnimeSourceViewModel, BrowseAnimeSourceViewModel.Factory> {
                 create(
@@ -284,10 +297,13 @@ data class BrowseAnimeSourceScreen(
         ) { paddingValues ->
             // Reset the Lazy layout's scroll position when a new search/listing is opened.
             // Retaining an old index after Paging replaces 60 items with 25 can crash.
-            key(state.listing, state.searchGeneration) {
+            key(state.searchGeneration) {
+                val scroll = owner.scrollState(state.searchGeneration)
                 BrowseAnimeSourceContent(
                     source = viewModel.source,
                     animeList = viewModel.animePagerFlow.collectAsLazyPagingItems(),
+                    gridState = scroll.grid,
+                    listState = scroll.list,
                     columns = viewModel.getColumnsPreference(LocalConfiguration.current.orientation),
                     entries = viewModel.getColumnsPreferenceForCurrentOrientation(LocalConfiguration.current.orientation),
                     topBarHeight = topBarHeight,
