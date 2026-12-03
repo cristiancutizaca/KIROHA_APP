@@ -21,6 +21,7 @@ import eu.kanade.tachiyomi.network.HttpException
 import eu.kanade.tachiyomi.source.UnmeteredSource
 import eu.kanade.tachiyomi.source.model.Page
 import eu.kanade.tachiyomi.source.online.HttpSource
+import eu.kanade.tachiyomi.util.lang.Hash.md5
 import eu.kanade.tachiyomi.util.storage.DiskUtil
 import eu.kanade.tachiyomi.util.storage.DiskUtil.NOMEDIA_FILE
 import eu.kanade.tachiyomi.util.storage.saveTo
@@ -47,7 +48,9 @@ import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
 import logcat.LogPriority
@@ -117,6 +120,8 @@ class MangaDownloader(
     // Limit simultaneous page work across all chapters, not just within each one.
     private val pagePermits = Semaphore(MAX_CONCURRENT_PAGES)
     private var downloaderJob: Job? = null
+    // Wait for cancelled children to close their SAF streams before resuming.
+    private val downloadRunMutex = Mutex()
 
     /**
      * Whether the downloader is running.
@@ -229,54 +234,56 @@ class MangaDownloader(
         if (isRunning) return
 
         downloaderJob = scope.launchIO {
-            val activeDownloadsFlow = queueState.transformLatest { queue ->
-                while (true) {
-                    val activeDownloads = queue.asSequence()
-                        .filter {
-                            it.status.value <= MangaDownload.State.DOWNLOADING.value
-                        } // Ignore completed downloads, leave them in the queue
-                        .groupBy { it.source }
-                        .toList().take(5)
-                        .flatMap { (_, downloads) -> downloads }
-                        // Honor the configured global chapter count, even when all chapters
-                        // belong to the same extension. Page work has its own global cap.
-                        .take(
-                            minOf(
-                                downloadPreferences.numberOfDownloads.get().coerceIn(1, 5),
-                                thermalChapterLimit(),
-                                MAX_CONCURRENT_CHAPTERS,
-                            ),
-                        )
-                    emit(activeDownloads)
+            downloadRunMutex.withLock {
+                val activeDownloadsFlow = queueState.transformLatest { queue ->
+                    while (true) {
+                        val activeDownloads = queue.asSequence()
+                            .filter {
+                                it.status.value <= MangaDownload.State.DOWNLOADING.value
+                            } // Ignore completed downloads, leave them in the queue
+                            .groupBy { it.source }
+                            .toList().take(5)
+                            .flatMap { (_, downloads) -> downloads }
+                            // Honor the configured global chapter count, even when all chapters
+                            // belong to the same extension. Page work has its own global cap.
+                            .take(
+                                minOf(
+                                    downloadPreferences.numberOfDownloads.get().coerceIn(1, 5),
+                                    thermalChapterLimit(),
+                                    MAX_CONCURRENT_CHAPTERS,
+                                ),
+                            )
+                        emit(activeDownloads)
 
-                    if (activeDownloads.isEmpty()) break
-                    // Suspend until a download enters the ERROR state
-                    val activeDownloadsErroredFlow =
-                        combine(activeDownloads.map(MangaDownload::statusFlow)) { states ->
-                            states.contains(MangaDownload.State.ERROR)
-                        }.filter { it }
-                    activeDownloadsErroredFlow.first()
-                }
-            }.distinctUntilChanged()
-
-            // Use supervisorScope to cancel child jobs when the downloader job is cancelled
-            supervisorScope {
-                // MangaDownload mutates its pages/status during downloading.
-                // Never use it as a HashMap key, or repeated pause/resume can
-                // launch the same chapter again when the key's hash changes.
-                val downloadJobs = mutableMapOf<Long, Job>()
-
-                activeDownloadsFlow.collectLatest { activeDownloads ->
-                    val activeChapterIds = activeDownloads.mapTo(hashSetOf()) { it.chapter.id }
-                    val jobsToStop = downloadJobs.filterKeys { it !in activeChapterIds }
-                    jobsToStop.forEach { (chapterId, job) ->
-                        job.cancel()
-                        downloadJobs.remove(chapterId)
+                        if (activeDownloads.isEmpty()) break
+                        // Suspend until a download enters the ERROR state
+                        val activeDownloadsErroredFlow =
+                            combine(activeDownloads.map(MangaDownload::statusFlow)) { states ->
+                                states.contains(MangaDownload.State.ERROR)
+                            }.filter { it }
+                        activeDownloadsErroredFlow.first()
                     }
+                }.distinctUntilChanged()
 
-                    val downloadsToStart = activeDownloads.filter { it.chapter.id !in downloadJobs }
-                    downloadsToStart.forEach { download ->
-                        downloadJobs[download.chapter.id] = launchDownloadJob(download)
+                // Use supervisorScope to cancel child jobs when the downloader job is cancelled
+                supervisorScope {
+                    // MangaDownload mutates its pages/status during downloading.
+                    // Never use it as a HashMap key, or repeated pause/resume can
+                    // launch the same chapter again when the key's hash changes.
+                    val downloadJobs = mutableMapOf<Long, Job>()
+
+                    activeDownloadsFlow.collectLatest { activeDownloads ->
+                        val activeChapterIds = activeDownloads.mapTo(hashSetOf()) { it.chapter.id }
+                        val jobsToStop = downloadJobs.filterKeys { it !in activeChapterIds }
+                        jobsToStop.forEach { (chapterId, job) ->
+                            job.cancel()
+                            downloadJobs.remove(chapterId)
+                        }
+
+                        val downloadsToStart = activeDownloads.filter { it.chapter.id !in downloadJobs }
+                        downloadsToStart.forEach { download ->
+                            downloadJobs[download.chapter.id] = launchDownloadJob(download)
+                        }
                     }
                 }
             }
@@ -399,7 +406,18 @@ class MangaDownloader(
             download.chapter.scanlator,
             download.chapter.url,
         )
-        val tmpDir = mangaDir.createDirectory(chapterDirname + TMP_DIR_SUFFIX)!!
+        // Recover a committed chapter if the process died before queue removal.
+        val completed = mangaDir.findFile(chapterDirname)?.takeIf { it.isDirectory }
+            ?: mangaDir.findFile("$chapterDirname.cbz")?.takeIf { it.isFile && it.length() > 0L }
+        if (completed != null) {
+            finishDownload(download, chapterDirname, mangaDir)
+            return
+        }
+
+        val temporaryName = chapterDirname + TMP_DIR_SUFFIX
+        val tmpDir = mangaDir.findFile(temporaryName)?.takeIf { it.isDirectory }
+            ?: mangaDir.createDirectory(temporaryName)
+            ?: error("Cannot open temporary chapter directory")
 
         try {
             // If the page list already exists, start from the file
@@ -456,9 +474,11 @@ class MangaDownloader(
                             // for image URLs that already exist in the restored temp folder.
                             val digits = pageList.size.toString().length.coerceAtLeast(3)
                             val prefix = "%0${digits}d".format(Locale.ENGLISH, page.number)
-                            val alreadySaved = existingImages[prefix]?.any {
-                                isDownloadedPageImage(it.name.orEmpty(), prefix)
-                            } == true
+                            val alreadySaved = findSavedPage(existingImages[prefix].orEmpty(), prefix) != null
+                            if (!alreadySaved) {
+                                page.progress = 0
+                                page.status = Page.State.QUEUE
+                            }
                             if (!alreadySaved && page.imageUrl.isNullOrEmpty()) {
                                 page.status = Page.State.LOAD_PAGE
                                 try {
@@ -488,29 +508,28 @@ class MangaDownloader(
             notifier.onProgressChange(download)
 
             // Do after download completes
-            if (!isDownloadSuccessful(download, tmpDir)) {
-                download.status = MangaDownload.State.ERROR
-                return
+            check(isDownloadSuccessful(download, tmpDir)) { "Chapter has missing or incomplete pages" }
+
+            // Metadata is optional. An extension or tracker must not prevent
+            // already downloaded pages from becoming a readable chapter.
+            try {
+                withTimeoutOrNull(FINAL_METADATA_TIMEOUT_MS) {
+                    createComicInfoFile(tmpDir, download.manga, download.chapter, download.source)
+                }
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                logcat(LogPriority.ERROR, e) { "Could not write optional chapter metadata" }
             }
 
-            createComicInfoFile(
-                tmpDir,
-                download.manga,
-                download.chapter,
-                download.source,
-            )
-
-            // Only rename the directory if it's downloaded
+            // Publish only after successful storage commit. Keep temporary
+            // pages on failure so retry does not consume the network again.
             if (downloadPreferences.saveChaptersAsCBZ.get()) {
                 archiveChapter(mangaDir, chapterDirname, tmpDir)
             } else {
-                tmpDir.renameTo(chapterDirname)
+                DiskUtil.createNoMediaFile(tmpDir, context)
+                check(tmpDir.renameTo(chapterDirname)) { "Could not finalize chapter directory" }
             }
-            cache.addChapter(chapterDirname, mangaDir, download.manga)
-
-            DiskUtil.createNoMediaFile(tmpDir, context)
-
-            download.status = MangaDownload.State.DOWNLOADED
+            finishDownload(download, chapterDirname, mangaDir)
         } catch (error: Throwable) {
             if (error is CancellationException) throw error
             // If the page list threw, it will resume here
@@ -538,9 +557,7 @@ class MangaDownloader(
         val filename = "%0${digitCount}d".format(Locale.ENGLISH, page.number)
 
         // An indexed lookup avoids scanning the SAF folder again for each page.
-        val imageFile = existingImages[filename]?.firstOrNull {
-            isDownloadedPageImage(it.name.orEmpty(), filename)
-        }
+        val imageFile = findSavedPage(existingImages[filename].orEmpty(), filename)
 
         // A saved page is valid without a freshly fetched image URL. Only pages
         // that are still missing require the source to provide one.
@@ -560,6 +577,13 @@ class MangaDownloader(
                 else -> downloadImage(page, download.source, tmpDir, filename, dataSaver)
             }
 
+            // If a split was interrupted, the original still exists. Remove
+            // incomplete split outputs before retrying, never the original.
+            if (file.name.orEmpty().startsWith("$filename.")) {
+                existingImages[filename].orEmpty()
+                    .filter { it.name.orEmpty().startsWith("${filename}__") }
+                    .forEach { check(it.delete()) { "Cannot clean interrupted image split" } }
+            }
             // When the page is ready, set page path, progress (just in case) and status
             splitTallImageIfNeeded(tmpDir, file, filename)
             page.uri = file.uri
@@ -612,7 +636,8 @@ class MangaDownloader(
                         stream = file.openOutputStream(it.code == 206),
                     )
                     val extension = getImageExtension(it, file)
-                    file.renameTo("$filename.$extension")
+                    check(file.length() > 0L) { "Empty page response" }
+                    check(file.renameTo("$filename.$extension")) { "Could not finalize page image" }
                 }
             } catch (e: HttpException) {
                 if (e.code == 416) {
@@ -650,8 +675,10 @@ class MangaDownloader(
                 input.copyTo(output)
             }
         }
-        val extension = cacheFile.inputStream().use { ImageUtil.findImageType(it) } ?: return tmpFile
-        tmpFile.renameTo("$filename.${extension.extension}")
+        val extension = cacheFile.inputStream().use { ImageUtil.findImageType(it) }
+            ?: error("Cached page is not a recognized image")
+        check(tmpFile.length() > 0L) { "Empty cached page" }
+        check(tmpFile.renameTo("$filename.${extension.extension}")) { "Could not finalize cached image" }
         cacheFile.delete()
         return tmpFile
     }
@@ -691,40 +718,42 @@ class MangaDownloader(
         download: MangaDownload,
         tmpDir: UniFile,
     ): Boolean {
-        // Page list hasn't been initialized
-        val downloadPageCount = download.pages?.size ?: return false
-        // Ensure that all pages have been downloaded
-        if (download.downloadedImages != downloadPageCount) {
-            return false
+        val pages = download.pages ?: return false
+        if (pages.isEmpty() || download.downloadedImages != pages.size) return false
+        val files = tmpDir.listFiles().orEmpty()
+            .filter { it.isFile && it.name?.endsWith(".tmp") != true }
+            .groupBy { it.name.orEmpty().substringBefore('.').substringBefore("__") }
+        val digits = pages.size.toString().length.coerceAtLeast(3)
+        // Count logical source pages, not files: tall images may produce many
+        // parts and SAF may retain unrelated metadata or temporary entries.
+        return pages.all { page ->
+            val prefix = "%0${digits}d".format(Locale.ENGLISH, page.number)
+            findSavedPage(files[prefix].orEmpty(), prefix) != null
         }
-        // Ensure that the chapter folder has all the pages
-        val downloadedImagesCount = tmpDir.listFiles().orEmpty().count {
-            val fileName = it.name.orEmpty()
-            when {
-                fileName in listOf(COMIC_INFO_FILE, NOMEDIA_FILE) -> false
-
-                fileName.endsWith(".tmp") -> false
-
-                // Only count the first split page and not the others
-                fileName.contains("__") && !fileName.endsWith("__001.jpg") -> false
-
-                else -> true
-            }
-        }
-        return downloadedImagesCount == downloadPageCount
     }
 
-    /**
-     * Checks if the file name matches a downloaded page image.
-     *
-     * @param fileName Name of the file to check
-     * @param pagePrefix Expected page prefix (e.g., "001")
-     */
-    private fun isDownloadedPageImage(fileName: String, pagePrefix: String): Boolean =
-        !fileName.endsWith(".tmp") && (
-            fileName.startsWith("$pagePrefix.") ||
-                fileName.startsWith("${pagePrefix}__001.")
-            )
+    private fun findSavedPage(files: List<UniFile>, prefix: String): UniFile? {
+        fun isSaved(file: UniFile, namePrefix: String): Boolean =
+            file.name.orEmpty().startsWith(namePrefix) &&
+                !file.name.orEmpty().endsWith(".tmp") && file.isFile && file.length() > 0L
+
+        // A surviving original takes precedence over split fragments left by
+        // a process killed midway through splitting.
+        return files.firstOrNull { isSaved(it, "$prefix.") }
+            ?: files.firstOrNull { isSaved(it, "${prefix}__001.") }
+    }
+
+    private suspend fun finishDownload(download: MangaDownload, chapterDirname: String, mangaDir: UniFile) {
+        try {
+            withTimeoutOrNull(FINAL_METADATA_TIMEOUT_MS) {
+                cache.addChapter(chapterDirname, mangaDir, download.manga)
+            }
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            logcat(LogPriority.ERROR, e) { "Chapter saved but download cache update failed" }
+        }
+        download.status = MangaDownload.State.DOWNLOADED
+    }
 
     /**
      * Archive the chapter pages as a CBZ.
@@ -734,13 +763,21 @@ class MangaDownloader(
         dirname: String,
         tmpDir: UniFile,
     ) {
-        val zip = mangaDir.createFile("$dirname.cbz$TMP_DIR_SUFFIX")!!
-        ZipWriter(context, zip).use { writer ->
-            tmpDir.listFiles()?.forEach { file ->
-                writer.write(file)
-            }
+        // The final filename already reserves only the .cbz suffix. A short
+        // staging name avoids exceeding the filesystem filename length limit.
+        val stagingName = "kiroha_${md5(dirname)}.cbz$TMP_DIR_SUFFIX"
+        mangaDir.findFile(stagingName)?.let {
+            check(it.delete()) { "Cannot replace incomplete chapter archive" }
         }
-        zip.renameTo("$dirname.cbz")
+        val zip = mangaDir.createFile(stagingName) ?: error("Cannot create chapter archive")
+        ZipWriter(context, zip).use { writer ->
+            val files = tmpDir.listFiles() ?: error("Cannot list chapter pages")
+            files.filter { it.isFile && it.length() > 0L && !it.name.orEmpty().endsWith(".tmp") && it.name != NOMEDIA_FILE }
+                .forEach { writer.write(it) }
+        }
+        check(zip.length() > 0L) { "Chapter archive is empty" }
+        check(zip.renameTo("$dirname.cbz")) { "Could not finalize chapter archive" }
+        // Never delete the source pages until the archive is committed.
         tmpDir.delete()
     }
 
@@ -885,6 +922,7 @@ class MangaDownloader(
         private const val MAX_CONCURRENT_CHAPTERS = 5
         private const val MAX_CONCURRENT_PAGES = 8
         private const val SOURCE_METADATA_TIMEOUT_MS = 60_000L
+        private const val FINAL_METADATA_TIMEOUT_MS = 15_000L
         private const val PROGRESS_NOTIFICATION_INTERVAL_MS = 1_000L
         const val TMP_DIR_SUFFIX = "_tmp"
         const val WARNING_NOTIF_TIMEOUT_MS = 30_000L
