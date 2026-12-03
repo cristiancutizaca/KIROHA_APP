@@ -47,6 +47,9 @@ import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withTimeoutOrNull
 import logcat.LogPriority
 import mihon.core.archive.ZipWriter
 import nl.adaptivity.xmlutil.serialization.XML
@@ -111,6 +114,8 @@ class MangaDownloader(
      * The throttler used to control the download speed.
      */
     private val throttler = Throttler()
+    // Limit simultaneous page work across all chapters, not just within each one.
+    private val pagePermits = Semaphore(MAX_CONCURRENT_PAGES)
     private var downloaderJob: Job? = null
 
     /**
@@ -232,10 +237,9 @@ class MangaDownloader(
                         } // Ignore completed downloads, leave them in the queue
                         .groupBy { it.source }
                         .toList().take(5)
-                        .flatMap { (_, downloads) -> downloads.take(2) }
-                        // The previous per-source limit multiplied by five sources, causing
-                        // up to 25 simultaneous chapter jobs (each fetching multiple pages).
-                        // Enforce one global cap to reduce CPU, network and thermal load.
+                        .flatMap { (_, downloads) -> downloads }
+                        // Honor the configured global chapter count, even when all chapters
+                        // belong to the same extension. Page work has its own global cap.
                         .take(
                             minOf(
                                 downloadPreferences.numberOfDownloads.get().coerceIn(1, 5),
@@ -293,8 +297,9 @@ class MangaDownloader(
         } catch (e: Throwable) {
             if (e is CancellationException) throw e
             logcat(LogPriority.ERROR, e)
-            notifier.onError(e.message)
-            stop()
+            download.status = MangaDownload.State.ERROR
+            notifier.onError(e.message, download.chapter.name, download.manga.title, download.manga.id)
+            if (areAllDownloadsFinished()) stop()
         }
     }
 
@@ -374,6 +379,7 @@ class MangaDownloader(
      * @param download the chapter to be downloaded.
      */
     private suspend fun downloadChapter(download: MangaDownload) {
+        download.status = MangaDownload.State.DOWNLOADING
         val mangaDir = provider.getMangaDir(download.manga.title, download.source, download.manga.url)
 
         val availSpace = DiskUtil.getAvailableStorageSpace(mangaDir)
@@ -399,7 +405,9 @@ class MangaDownloader(
             // If the page list already exists, start from the file
             val pageList = download.pages ?: run {
                 // Otherwise, pull page list from network and add them to download object
-                val pages = download.source.getPageList(download.chapter.toSChapter())
+                val pages = withTimeoutOrNull(SOURCE_METADATA_TIMEOUT_MS) {
+                    download.source.getPageList(download.chapter.toSChapter())
+                } ?: error("Timed out loading chapter pages")
 
                 if (pages.isEmpty()) {
                     throw Exception(context.stringResource(MR.strings.page_list_empty_error))
@@ -441,25 +449,30 @@ class MangaDownloader(
             // when the OS reports a hot device instead of multiplying socket load.
             var lastNotificationAt = 0L
             pageList.asFlow()
-                .flatMapMerge(concurrency = if (thermalChapterLimit() <= 2) 1 else 2) { page ->
+                .flatMapMerge(concurrency = thermalPageLimit()) { page ->
                     flow {
-                        // Keep completed images offline: do not call the extension
-                        // for image URLs that already exist in the restored temp folder.
-                        val digits = pageList.size.toString().length.coerceAtLeast(3)
-                        val prefix = "%0${digits}d".format(Locale.ENGLISH, page.number)
-                        val alreadySaved = existingImages[prefix]?.any {
-                            isDownloadedPageImage(it.name.orEmpty(), prefix)
-                        } == true
-                        if (!alreadySaved && page.imageUrl.isNullOrEmpty()) {
-                            page.status = Page.State.LOAD_PAGE
-                            try {
-                                page.imageUrl = download.source.getImageUrl(page)
-                            } catch (e: Throwable) {
-                                page.status = Page.State.ERROR
+                        pagePermits.withPermit {
+                            // Keep completed images offline: do not call the extension
+                            // for image URLs that already exist in the restored temp folder.
+                            val digits = pageList.size.toString().length.coerceAtLeast(3)
+                            val prefix = "%0${digits}d".format(Locale.ENGLISH, page.number)
+                            val alreadySaved = existingImages[prefix]?.any {
+                                isDownloadedPageImage(it.name.orEmpty(), prefix)
+                            } == true
+                            if (!alreadySaved && page.imageUrl.isNullOrEmpty()) {
+                                page.status = Page.State.LOAD_PAGE
+                                try {
+                                    page.imageUrl = withTimeoutOrNull(SOURCE_METADATA_TIMEOUT_MS) {
+                                        download.source.getImageUrl(page)
+                                    } ?: error("Timed out resolving page image")
+                                } catch (e: Throwable) {
+                                    if (e is CancellationException) throw e
+                                    page.status = Page.State.ERROR
+                                }
                             }
-                        }
 
-                        withIOContext { getOrDownloadImage(page, download, tmpDir, dataSaver, existingImages) }
+                            withIOContext { getOrDownloadImage(page, download, tmpDir, dataSaver, existingImages) }
+                        }
                         emit(page)
                     }.flowOn(Dispatchers.IO)
                 }
@@ -548,7 +561,7 @@ class MangaDownloader(
             }
 
             // When the page is ready, set page path, progress (just in case) and status
-            splitTallImageIfNeeded(page, tmpDir)
+            splitTallImageIfNeeded(tmpDir, file, filename)
             page.uri = file.uri
             page.progress = 100
             page.status = Page.State.READY
@@ -584,11 +597,15 @@ class MangaDownloader(
 
             try {
                 source.getImage(page, dataSaver, file.length()).use {
-                    throttler.apply {
-                        bytesPerSecond(downloadPreferences.downloadSpeedLimit.get().toLong() * 1024)
+                    val limit = downloadPreferences.downloadSpeedLimit.get().toLong() * 1024
+                    val bodySource = it.body.source()
+                    val input = if (limit > 0) {
+                        throttler.bytesPerSecond(limit)
+                        throttler.source(bodySource).buffer()
+                    } else {
+                        bodySource
                     }
-                    val throttledSource = throttler.source(it.body.source()).buffer()
-                    throttledSource.saveTo(
+                    input.saveTo(
                         // If the server supports partial downloads (HTTP 206),
                         // append to the existing file.
                         // Otherwise, start from scratch and overwrite the file.
@@ -606,7 +623,8 @@ class MangaDownloader(
             emit(file)
         }
             // Retry 3 times, waiting 2, 4 and 8 seconds between attempts.
-            .retryWhen { _, attempt ->
+            .retryWhen { error, attempt ->
+                if (error is CancellationException) throw error
                 if (attempt < 3) {
                     delay((2L shl attempt.toInt()).seconds)
                     true
@@ -632,7 +650,7 @@ class MangaDownloader(
                 input.copyTo(output)
             }
         }
-        val extension = ImageUtil.findImageType(cacheFile.inputStream()) ?: return tmpFile
+        val extension = cacheFile.inputStream().use { ImageUtil.findImageType(it) } ?: return tmpFile
         tmpFile.renameTo("$filename.${extension.extension}")
         cacheFile.delete()
         return tmpFile
@@ -650,22 +668,14 @@ class MangaDownloader(
         return ImageUtil.getExtensionFromMimeType(mime) { file.openInputStream() }
     }
 
-    private fun splitTallImageIfNeeded(page: Page, tmpDir: UniFile) {
+    private fun splitTallImageIfNeeded(tmpDir: UniFile, imageFile: UniFile, filenamePrefix: String) {
         if (!downloadPreferences.splitTallImages.get()) return
 
         try {
-            val filenamePrefix = "%03d".format(Locale.ENGLISH, page.number)
-            val imageFile = tmpDir.listFiles()?.firstOrNull { it.name.orEmpty().startsWith(filenamePrefix) }
-                ?: error(context.stringResource(MR.strings.download_notifier_split_page_not_found, page.number))
-
-            // If the original page was previously split, then skip
+            // The downloaded file is already known. Listing the entire SAF folder
+            // for every image made long webtoon chapters increasingly expensive.
             if (imageFile.name.orEmpty().startsWith("${filenamePrefix}__")) return
-
-            ImageUtil.splitTallImage(
-                tmpDir,
-                imageFile,
-                filenamePrefix,
-            )
+            ImageUtil.splitTallImage(tmpDir, imageFile, filenamePrefix)
         } catch (e: Exception) {
             logcat(LogPriority.ERROR, e) { "Failed to split downloaded image" }
         }
@@ -865,8 +875,16 @@ class MangaDownloader(
         }
     }
 
+    private fun thermalPageLimit(): Int = when (thermalChapterLimit()) {
+        1 -> 1
+        2 -> 2
+        else -> 3
+    }
+
     companion object {
-        private const val MAX_CONCURRENT_CHAPTERS = 2
+        private const val MAX_CONCURRENT_CHAPTERS = 5
+        private const val MAX_CONCURRENT_PAGES = 8
+        private const val SOURCE_METADATA_TIMEOUT_MS = 60_000L
         private const val PROGRESS_NOTIFICATION_INTERVAL_MS = 1_000L
         const val TMP_DIR_SUFFIX = "_tmp"
         const val WARNING_NOTIF_TIMEOUT_MS = 30_000L
