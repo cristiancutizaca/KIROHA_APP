@@ -37,9 +37,9 @@ class SourceLatestPagingSource(source: CatalogueSource) : SourcePagingSource(sou
 /**
  * Mihon-compatible, forward-only source paging.
  *
- * Pages and ordering come directly from the installed extension. Do not sort,
- * skip, or reinterpret the extension's result pages in the reader. This makes
- * searches, popular titles, and latest updates behave like Mihon's browse.
+ * Pages and ordering come directly from the installed extension. Preserve the
+ * order of unique titles and continue through intermediate pages without new
+ * items while the extension reports more results.
  */
 abstract class SourcePagingSource(
     protected val source: CatalogueSource,
@@ -50,29 +50,49 @@ abstract class SourcePagingSource(
     abstract suspend fun requestNextPage(currentPage: Int): MangasPage
 
     override suspend fun load(params: LoadParams<Long>): LoadResult<Long, SManga> {
-        val page = params.key ?: 1L
+        var page = params.key ?: 1L
+        var pagesWithoutProgress = 0
 
-        return try {
-            val response = withIOContext {
-                requestNextPage(page.toInt())
-                    .takeIf { it.mangas.isNotEmpty() }
-                    ?: throw MangaSourceNoResultsException()
+        try {
+            while (true) {
+                val response = withIOContext { requestNextPage(page.toInt()) }
+                // Preserve source order and its continuation flag. Some extensions
+                // return empty or overlapping intermediate pages before new titles.
+                val manga = response.mangas.filter { seenManga.add(it.url) }
+
+                if (manga.isNotEmpty() || !response.hasNextPage) {
+                    if (seenManga.isEmpty() && !response.hasNextPage) {
+                        throw MangaSourceNoResultsException()
+                    }
+                    return LoadResult.Page(
+                        data = manga,
+                        prevKey = null,
+                        nextKey = if (response.hasNextPage) page + 1 else null,
+                    )
+                }
+
+                // Avoid a stalled Paging append when an extension reports more
+                // pages but returns no new items. A broken source must not loop
+                // indefinitely or silently mark a partial search as complete.
+                pagesWithoutProgress++
+                if (pagesWithoutProgress >= MAX_PAGES_WITHOUT_PROGRESS) {
+                    return LoadResult.Error(
+                        IllegalStateException(
+                            "Manga source ${source.id} returned $pagesWithoutProgress pages without new items",
+                        ),
+                    )
+                }
+                page++
             }
-
-            // Keep the exact order returned by the extension, de-duplicating
-            // by its URL just as Mihon does.
-            val manga = response.mangas.filter { seenManga.add(it.url) }
-
-            LoadResult.Page(
-                data = manga,
-                prevKey = null,
-                nextKey = if (response.hasNextPage) page + 1 else null,
-            )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            LoadResult.Error(e)
+            return LoadResult.Error(e)
         }
+    }
+
+    private companion object {
+        const val MAX_PAGES_WITHOUT_PROGRESS = 12
     }
 
     override fun getRefreshKey(state: PagingState<Long, SManga>): Long? {
