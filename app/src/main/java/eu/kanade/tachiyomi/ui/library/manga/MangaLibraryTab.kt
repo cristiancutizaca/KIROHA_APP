@@ -12,6 +12,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -24,6 +25,7 @@ import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.util.fastAll
 import androidx.compose.ui.util.fastAny
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 import cafe.adriel.voyager.navigator.LocalNavigator
 import cafe.adriel.voyager.navigator.Navigator
@@ -98,6 +100,20 @@ data object MangaLibraryTab : Tab {
     @OptIn(ExperimentalMaterial3Api::class)
     @Composable
     override fun Content() {
+        // Keep the library model alive while the reader/detail screen replaces the composition.
+        val owner = (LocalContext.current as? MainActivity) ?: LocalViewModelStoreOwner.current
+        if (owner != null) {
+            CompositionLocalProvider(LocalViewModelStoreOwner provides owner) {
+                LibraryContent()
+            }
+        } else {
+            LibraryContent()
+        }
+    }
+
+    @OptIn(ExperimentalMaterial3Api::class)
+    @Composable
+    private fun LibraryContent() {
         val navigator = LocalNavigator.currentOrThrow
         val context = LocalContext.current
         val scope = rememberCoroutineScope()
@@ -246,6 +262,8 @@ data object MangaLibraryTab : Tab {
 
                 else -> {
                     MangaLibraryContent(
+                        scrollState = viewModel.libraryScrollState,
+                        groupType = state.groupType,
                         categories = state.categories,
                         searchQuery = state.searchQuery,
                         selection = state.selection,

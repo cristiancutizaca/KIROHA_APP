@@ -21,7 +21,9 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import eu.kanade.core.preference.PreferenceMutableState
 import eu.kanade.presentation.library.components.GlobalSearchItem
+import eu.kanade.presentation.library.components.LibraryScrollState
 import eu.kanade.tachiyomi.ui.library.anime.AnimeLibraryItem
+import tachiyomi.domain.category.model.Category
 import tachiyomi.domain.library.anime.LibraryAnime
 import tachiyomi.domain.library.model.LibraryDisplayMode
 import tachiyomi.i18n.MR
@@ -31,6 +33,9 @@ import tachiyomi.presentation.core.util.plus
 @Composable
 fun AnimeLibraryPager(
     state: PagerState,
+    categories: List<Category>,
+    groupType: Int,
+    scrollState: LibraryScrollState,
     contentPadding: PaddingValues,
     hasActiveFilters: Boolean,
     selectedAnime: List<LibraryAnime>,
@@ -50,12 +55,14 @@ fun AnimeLibraryPager(
         HorizontalPager(
             modifier = Modifier.fillMaxSize(),
             state = state,
+            key = { page -> categories[page].id },
             verticalAlignment = Alignment.Top,
         ) { page ->
             if (page !in ((state.currentPage - 1)..(state.currentPage + 1))) {
                 // To make sure only one offscreen page is being composed
                 return@HorizontalPager
             }
+            val category = categories.getOrNull(page) ?: return@HorizontalPager
             val library = getLibraryForPage(page)
 
             if (library.isEmpty()) {
@@ -68,6 +75,7 @@ fun AnimeLibraryPager(
                 return@HorizontalPager
             }
 
+            val position = scrollState.forCategory(groupType, category.id, searchQuery)
             val displayMode by getDisplayMode(page)
             val configuration = LocalConfiguration.current
             val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
@@ -76,6 +84,7 @@ fun AnimeLibraryPager(
             when (displayMode) {
                 LibraryDisplayMode.List -> {
                     AnimeLibraryList(
+                        state = position.list,
                         items = library,
                         entries = columns,
                         containerHeight = containerHeightPx,
@@ -91,6 +100,7 @@ fun AnimeLibraryPager(
 
                 LibraryDisplayMode.CompactGrid, LibraryDisplayMode.CoverOnlyGrid -> {
                     AnimeLibraryCompactGrid(
+                        state = position.grid,
                         items = library,
                         showTitle = displayMode is LibraryDisplayMode.CompactGrid,
                         columns = columns,
@@ -106,6 +116,7 @@ fun AnimeLibraryPager(
 
                 LibraryDisplayMode.ComfortableGrid -> {
                     AnimeLibraryComfortableGrid(
+                        state = position.grid,
                         items = library,
                         columns = columns,
                         contentPadding = contentPadding,
@@ -121,6 +132,7 @@ fun AnimeLibraryPager(
                 // KMK -->
                 LibraryDisplayMode.ComfortableGridPanorama -> {
                     AnimeLibraryComfortableGrid(
+                        state = position.grid,
                         items = library,
                         columns = columns,
                         contentPadding = contentPadding,

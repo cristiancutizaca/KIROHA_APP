@@ -2,6 +2,7 @@ package eu.kanade.presentation.library.manga
 
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
@@ -18,6 +19,7 @@ import tachiyomi.domain.library.manga.LibraryManga
 
 @Composable
 internal fun MangaLibraryCompactGrid(
+    state: LazyGridState,
     items: List<MangaLibraryItem>,
     showTitle: Boolean,
     columns: Int,
@@ -31,6 +33,7 @@ internal fun MangaLibraryCompactGrid(
 ) {
     LazyLibraryGrid(
         modifier = Modifier.fillMaxSize(),
+        state = state,
         columns = columns,
         contentPadding = contentPadding,
     ) {
@@ -38,6 +41,7 @@ internal fun MangaLibraryCompactGrid(
 
         items(
             items = items,
+            key = { it.libraryManga.manga.id },
             contentType = { "manga_library_compact_grid_item" },
         ) { libraryItem ->
             val manga = libraryItem.libraryManga.manga

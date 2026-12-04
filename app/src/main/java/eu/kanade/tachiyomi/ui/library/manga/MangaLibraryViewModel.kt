@@ -11,6 +11,7 @@ import androidx.compose.ui.util.fastMap
 import androidx.compose.ui.util.fastMapNotNull
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import eu.kanade.presentation.library.components.LibraryScrollState
 import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.ContributesIntoMap
 import dev.zacsweers.metro.Inject
@@ -119,6 +120,8 @@ class MangaLibraryViewModel(
     private val getTracks: GetMangaTracks,
     // SY <--
 ) : ViewModel() {
+
+    val libraryScrollState = LibraryScrollState()
 
     // Keep the last rendered library while navigation recreates this ViewModel.
     // Database flows still refresh it reactively after returning from the reader.

@@ -17,6 +17,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalLayoutDirection
 import eu.kanade.core.preference.PreferenceMutableState
 import eu.kanade.presentation.library.components.LibraryTabs
+import eu.kanade.presentation.library.components.LibraryScrollState
 import eu.kanade.tachiyomi.ui.library.anime.AnimeLibraryItem
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -28,6 +29,8 @@ import kotlin.time.Duration.Companion.seconds
 
 @Composable
 fun AnimeLibraryContent(
+    scrollState: LibraryScrollState,
+    groupType: Int,
     categories: List<Category>,
     searchQuery: String?,
     selection: List<LibraryAnime>,
@@ -54,7 +57,7 @@ fun AnimeLibraryContent(
             end = contentPadding.calculateEndPadding(LocalLayoutDirection.current),
         ),
     ) {
-        val coercedCurrentPage = remember { currentPage().coerceIn(0, categories.lastIndex) }
+        val coercedCurrentPage = remember { currentPage().coerceIn(0, categories.lastIndex.coerceAtLeast(0)) }
         val pagerState = rememberPagerState(coercedCurrentPage) { categories.size }
 
         val scope = rememberCoroutineScope()
@@ -98,6 +101,9 @@ fun AnimeLibraryContent(
         ) {
             AnimeLibraryPager(
                 state = pagerState,
+                categories = categories,
+                groupType = groupType,
+                scrollState = scrollState,
                 contentPadding = PaddingValues(bottom = contentPadding.calculateBottomPadding()),
                 hasActiveFilters = hasActiveFilters,
                 selectedAnime = selection,

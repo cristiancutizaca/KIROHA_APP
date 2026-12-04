@@ -3,6 +3,7 @@ package eu.kanade.presentation.library.manga
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
@@ -21,6 +22,7 @@ import tachiyomi.presentation.core.util.plus
 
 @Composable
 internal fun MangaLibraryList(
+    state: LazyListState,
     items: List<MangaLibraryItem>,
     entries: Int,
     containerHeight: Int,
@@ -34,6 +36,7 @@ internal fun MangaLibraryList(
 ) {
     FastScrollLazyColumn(
         modifier = Modifier.fillMaxSize(),
+        state = state,
         contentPadding = contentPadding + PaddingValues(vertical = 8.dp),
     ) {
         item {
@@ -48,6 +51,7 @@ internal fun MangaLibraryList(
 
         items(
             items = items,
+            key = { it.libraryManga.manga.id },
             contentType = { "manga_library_list_item" },
         ) { libraryItem ->
             val manga = libraryItem.libraryManga.manga

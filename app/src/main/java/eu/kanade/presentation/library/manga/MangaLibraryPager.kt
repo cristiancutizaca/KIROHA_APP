@@ -21,7 +21,9 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import eu.kanade.core.preference.PreferenceMutableState
 import eu.kanade.presentation.library.components.GlobalSearchItem
+import eu.kanade.presentation.library.components.LibraryScrollState
 import eu.kanade.tachiyomi.ui.library.manga.MangaLibraryItem
+import tachiyomi.domain.category.model.Category
 import tachiyomi.domain.library.manga.LibraryManga
 import tachiyomi.domain.library.model.LibraryDisplayMode
 import tachiyomi.i18n.MR
@@ -31,6 +33,9 @@ import tachiyomi.presentation.core.util.plus
 @Composable
 fun MangaLibraryPager(
     state: PagerState,
+    categories: List<Category>,
+    groupType: Int,
+    scrollState: LibraryScrollState,
     contentPadding: PaddingValues,
     hasActiveFilters: Boolean,
     checkingDownloads: Boolean,
@@ -51,12 +56,14 @@ fun MangaLibraryPager(
         HorizontalPager(
             modifier = Modifier.fillMaxSize(),
             state = state,
+            key = { page -> categories[page].id },
             verticalAlignment = Alignment.Top,
         ) { page ->
             if (page !in ((state.currentPage - 1)..(state.currentPage + 1))) {
                 // To make sure only one offscreen page is being composed
                 return@HorizontalPager
             }
+            val category = categories.getOrNull(page) ?: return@HorizontalPager
             val library = getLibraryForPage(page)
 
             if (library.isEmpty()) {
@@ -70,6 +77,7 @@ fun MangaLibraryPager(
                 return@HorizontalPager
             }
 
+            val position = scrollState.forCategory(groupType, category.id, searchQuery)
             val displayMode by getDisplayMode(page)
             val configuration = LocalConfiguration.current
             val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
@@ -78,6 +86,7 @@ fun MangaLibraryPager(
             when (displayMode) {
                 LibraryDisplayMode.List -> {
                     MangaLibraryList(
+                        state = position.list,
                         items = library,
                         entries = columns,
                         containerHeight = containerHeightPx,
@@ -93,6 +102,7 @@ fun MangaLibraryPager(
 
                 LibraryDisplayMode.CompactGrid, LibraryDisplayMode.CoverOnlyGrid -> {
                     MangaLibraryCompactGrid(
+                        state = position.grid,
                         items = library,
                         showTitle = displayMode is LibraryDisplayMode.CompactGrid,
                         columns = columns,
@@ -108,6 +118,7 @@ fun MangaLibraryPager(
 
                 LibraryDisplayMode.ComfortableGrid -> {
                     MangaLibraryComfortableGrid(
+                        state = position.grid,
                         items = library,
                         columns = columns,
                         contentPadding = contentPadding,
@@ -122,6 +133,7 @@ fun MangaLibraryPager(
 
                 LibraryDisplayMode.ComfortableGridPanorama -> {
                     MangaLibraryComfortableGrid(
+                        state = position.grid,
                         items = library,
                         columns = columns,
                         contentPadding = contentPadding,

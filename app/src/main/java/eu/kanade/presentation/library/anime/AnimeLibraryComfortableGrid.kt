@@ -2,6 +2,7 @@ package eu.kanade.presentation.library.anime
 
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
@@ -18,6 +19,7 @@ import tachiyomi.domain.library.anime.LibraryAnime
 
 @Composable
 internal fun AnimeLibraryComfortableGrid(
+    state: LazyGridState,
     items: List<AnimeLibraryItem>,
     columns: Int,
     contentPadding: PaddingValues,
@@ -30,6 +32,7 @@ internal fun AnimeLibraryComfortableGrid(
 ) {
     LazyLibraryGrid(
         modifier = Modifier.fillMaxSize(),
+        state = state,
         columns = columns,
         contentPadding = contentPadding,
     ) {
@@ -37,6 +40,7 @@ internal fun AnimeLibraryComfortableGrid(
 
         items(
             items = items,
+            key = { it.libraryAnime.anime.id },
             contentType = { "anime_library_comfortable_grid_item" },
         ) { libraryItem ->
             val anime = libraryItem.libraryAnime.anime
