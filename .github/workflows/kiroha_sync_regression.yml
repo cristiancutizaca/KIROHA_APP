@@ -1,0 +1,49 @@
+name: Kiroha sync journal regression
+
+on:
+  pull_request:
+    paths:
+      - 'kiroha-core/**'
+      - 'app/src/main/java/eu/kanade/tachiyomi/data/sync/**'
+      - '.github/workflows/kiroha_sync_regression.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sqlite-regression:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version-file: .github/.java-version
+      - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Enable emulator access
+        run: sudo chmod a+rw /dev/kvm
+      - name: Prepare Android emulator
+        run: |
+          sdkmanager "platform-tools" "emulator" "system-images;android-35;google_apis;x86_64"
+          echo no | avdmanager create avd --force --name kiroha-sync-test --package "system-images;android-35;google_apis;x86_64"
+          emulator -avd kiroha-sync-test -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect > /tmp/kiroha-emulator.log 2>&1 &
+          timeout 300 adb wait-for-device
+          timeout 300 bash -c 'until [ "$(adb shell getprop sys.boot_completed | tr -d "\r")" = "1" ]; do sleep 5; done'
+          adb shell input keyevent 82
+      - name: Run real SQLite Android regression tests
+        run: |
+          chmod +x gradlew
+          ./gradlew :kiroha-core:connectedDebugAndroidTest --stacktrace --no-daemon
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kiroha-sync-regression-results
+          path: |
+            kiroha-core/build/reports/androidTests/
+            kiroha-core/build/outputs/androidTest-results/
+            /tmp/kiroha-emulator.log
+          if-no-files-found: warn

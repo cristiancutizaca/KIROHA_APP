@@ -14,6 +14,7 @@ import kiroha.core.AndroidKeyValueStore
 import kiroha.core.DeviceRegistry
 import kiroha.core.DownloadAvailability
 import kiroha.core.KirohaIdentity
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import mihon.core.archive.archiveReader
 import mihon.core.archive.epubReader
@@ -57,6 +58,8 @@ class ChapterLoader(
         withIOContext {
             logcat { "Loading pages for ${chapter.chapter.name}" }
             try {
+                chapter.pageLoader?.recycle()
+                chapter.pageLoader = null
                 val loader = getPageLoader(chapter)
                 chapter.pageLoader = loader
 
@@ -75,7 +78,10 @@ class ChapterLoader(
 
                 chapter.state = ReaderChapter.State.Loaded(pages)
             } catch (e: Throwable) {
-                chapter.state = ReaderChapter.State.Error(e)
+                // A failed page-list request must not leave an idle HTTP worker behind.
+                chapter.pageLoader?.recycle()
+                chapter.pageLoader = null
+                chapter.state = if (e is CancellationException) ReaderChapter.State.Wait else ReaderChapter.State.Error(e)
                 throw e
             }
         }

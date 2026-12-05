@@ -14,8 +14,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.GlobalScope
-import kotlinx.coroutines.flow.filter
-import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.suspendCancellableCoroutine
 import logcat.LogPriority
@@ -24,6 +22,7 @@ import tachiyomi.core.common.util.lang.withIOContext
 import tachiyomi.core.common.util.system.logcat
 import java.io.IOException
 import java.util.concurrent.PriorityBlockingQueue
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.min
 
@@ -44,27 +43,50 @@ internal class HttpPageLoader(
      * A queue used to manage requests one by one while allowing priorities.
      */
     private val queue = PriorityBlockingQueue<PriorityPage>()
+    private val queueLock = Any()
+    private val queuedByIndex = HashMap<Int, PriorityPage>()
+    private val active = AtomicBoolean(true)
 
-    private val preloadSize = readerPreferences.preloadSize.get()
+    private val preloadSize = readerPreferences.preloadSize.get().coerceIn(0, 12)
 
     // SY -->
     private val dataSaver = DataSaver(source, sourcePreferences)
     // SY <--
 
-    init {
-        scope.launchIO {
-            flow {
-                while (true) {
-                    emit(runInterruptible { queue.take() })
+    private val loaderJob = scope.launchIO {
+        while (active.get()) {
+            val request = runInterruptible { queue.take() }
+            val current = synchronized(queueLock) {
+                if (queuedByIndex[request.page.index] !== request) {
+                    false
+                } else {
+                    queuedByIndex.remove(request.page.index)
+                    true
                 }
             }
-                .filter { it.page.status == Page.State.QUEUE }
-                .collect {
-                    internalLoadPage(
-                        page = it.page,
-                        force = it.priority == PriorityPage.RETRY,
-                    )
-                }
+            if (current && active.get() && request.page.status == Page.State.QUEUE) {
+                internalLoadPage(request.page, force = request.priority == PriorityPage.RETRY)
+            }
+        }
+    }
+
+    // Repeated Compose subscriptions/preloads must not enqueue the same image over and over.
+    // A visible page or manual retry can promote a queued prefetch.
+    private fun enqueue(page: ReaderPage, priority: Int): PriorityPage? = synchronized(queueLock) {
+        if (!active.get()) return@synchronized null
+        val existing = queuedByIndex[page.index]
+        if (existing != null && existing.priority >= priority) return@synchronized null
+        if (existing != null) queue.remove(existing)
+        val request = PriorityPage(page, priority)
+        queuedByIndex[page.index] = request
+        queue.offer(request)
+        request
+    }
+
+    private fun removeRequest(request: PriorityPage): Unit = synchronized(queueLock) {
+        if (queuedByIndex[request.page.index] === request) {
+            queuedByIndex.remove(request.page.index)
+            queue.remove(request)
         }
     }
 
@@ -99,6 +121,7 @@ internal class HttpPageLoader(
      * Loads a page through the queue. Handles re-enqueueing pages if they were evicted from the cache.
      */
     override suspend fun loadPage(page: ReaderPage) = withIOContext {
+        if (!active.get()) return@withIOContext
         val imageUrl = page.imageUrl
 
         // Check if the image has been deleted
@@ -118,15 +141,17 @@ internal class HttpPageLoader(
 
         val queuedPages = mutableListOf<PriorityPage>()
         if (page.status == Page.State.QUEUE) {
-            queuedPages += PriorityPage(page, PriorityPage.DEFAULT).also { queue.offer(it) }
+            enqueue(page, PriorityPage.DEFAULT)?.let(queuedPages::add)
         }
         queuedPages += preloadNextPages(page, preloadSize)
 
         suspendCancellableCoroutine<Nothing> { continuation ->
             continuation.invokeOnCancellation {
                 queuedPages.forEach {
-                    if (it.page.status == Page.State.QUEUE) {
-                        queue.remove(it)
+                    // A visible-page request can be shared by another subscriber.
+                    // Only discard speculative prefetch on cancellation.
+                    if (it.priority == PriorityPage.ADJACENT && it.page.status == Page.State.QUEUE) {
+                        removeRequest(it)
                     }
                 }
             }
@@ -140,13 +165,18 @@ internal class HttpPageLoader(
         if (page.status == Page.State.ERROR) {
             page.status = Page.State.QUEUE
         }
-        queue.offer(PriorityPage(page, PriorityPage.RETRY))
+        enqueue(page, PriorityPage.RETRY)
     }
 
     @OptIn(DelicateCoroutinesApi::class)
     override fun recycle() {
         super.recycle()
-        queue.clear()
+        active.set(false)
+        loaderJob.cancel()
+        synchronized(queueLock) {
+            queue.clear()
+            queuedByIndex.clear()
+        }
 
         // Cache current page list progress for online chapters to allow a faster reopen
         chapter.pages?.let { pages ->
@@ -178,7 +208,7 @@ internal class HttpPageLoader(
             .subList(pageIndex + 1, min(pageIndex + 1 + amount, pages.size))
             .mapNotNull {
                 if (it.status == Page.State.QUEUE) {
-                    PriorityPage(it, PriorityPage.ADJACENT).apply { queue.offer(this) }
+                    enqueue(it, PriorityPage.ADJACENT)
                 } else {
                     null
                 }

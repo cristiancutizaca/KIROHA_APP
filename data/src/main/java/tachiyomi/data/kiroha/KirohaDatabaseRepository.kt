@@ -55,7 +55,7 @@ class KirohaDatabaseRepository(
         )
     }
 
-    suspend fun pendingEvents(): List<SyncEvent> = database.kiroha_sync_eventQueries.getPendingKirohaSyncEvents()
+    suspend fun pendingEvents(deviceId: String, limit: Long): List<SyncEvent> = database.kiroha_sync_eventQueries.getPendingKirohaSyncEvents(deviceId, limit)
         .awaitAsList()
         .map { row ->
             SyncEvent(

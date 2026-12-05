@@ -159,6 +159,7 @@ import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import logcat.AndroidLogcatLogger
 import logcat.LogPriority
@@ -362,12 +363,20 @@ class App : Application(), DefaultLifecycleObserver, SingletonImageLoader.Factor
         setupInjekt(graph)
         graph.inject(this)
         if (packageName == getProcessName()) {
-            initializeKirohaDevice()
-            initializeKirohaDownloadRecorder()
-            if (runCatching { KirohaSyncConfig.read(this) != null }.getOrDefault(false)) {
-                initializeKirohaStorageIndex()
-                KirohaSyncJob.enqueue(this)
-                KirohaSyncJob.ensurePeriodic(this)
+            ProcessLifecycleOwner.get().lifecycleScope.launch {
+                try {
+                    withContext(Dispatchers.IO) { initializeKirohaDevice() }
+                    initializeKirohaDownloadRecorder()
+                    if (runCatching { KirohaSyncConfig.read(this@App) != null }.getOrDefault(false)) {
+                        initializeKirohaStorageIndex()
+                        KirohaSyncJob.enqueue(this@App)
+                        KirohaSyncJob.ensurePeriodic(this@App)
+                    }
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    logcat(LogPriority.ERROR, error) { "Kiroha sync initialization failed" }
+                }
             }
         }
         Injekt.importModule(injektMetroInteropModule)
@@ -801,13 +810,16 @@ class App : Application(), DefaultLifecycleObserver, SingletonImageLoader.Factor
         return super.getPackageName()
     }
 
-    private fun initializeKirohaDevice() {
+    private suspend fun initializeKirohaDevice() {
         val store = AndroidKeyValueStore(this)
+        val journal = LocalSyncJournal(store)
+        // Import before rewriting any bootstrap preferences, and off the UI thread.
+        journal.migrateLegacy()
         val device = DeviceRegistry(store).getOrCreate(
             deviceName = AndroidDeviceInfo.name(this),
             appVersion = BuildConfig.VERSION_NAME,
         )
-        val heartbeat = LocalSyncJournal(store).append(
+        val heartbeat = journal.append(
             SyncEvent(
                 eventId = "",
                 entity = SyncEntity.DEVICE,
@@ -819,10 +831,8 @@ class App : Application(), DefaultLifecycleObserver, SingletonImageLoader.Factor
                 payload = "name=${device.deviceName};platform=${device.platform};version=${device.appVersion}",
             ),
         )
-        ProcessLifecycleOwner.get().lifecycleScope.launch(Dispatchers.IO) {
-            kirohaDatabaseRepository.upsertDevice(device)
-            kirohaDatabaseRepository.insertEvent(heartbeat)
-        }
+        kirohaDatabaseRepository.upsertDevice(device)
+        kirohaDatabaseRepository.insertEvent(heartbeat)
     }
 
     private var kirohaStorageIndexJob: kotlinx.coroutines.Job? = null

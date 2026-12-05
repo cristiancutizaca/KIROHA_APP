@@ -20,8 +20,14 @@ import kiroha.core.AndroidKeyValueStore
 import kiroha.core.DeviceRegistry
 import kiroha.core.LocalSyncJournal
 import kiroha.core.SyncClient
+import kiroha.core.SyncCursor
 import kiroha.core.SyncEntity
 import kiroha.core.SyncEvent
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import tachiyomi.domain.items.chapter.interactor.GetChapter
 import tachiyomi.domain.items.chapter.interactor.GetChapterByUrlAndMangaId
 import tachiyomi.domain.items.chapter.interactor.UpdateChapter
@@ -66,6 +72,14 @@ object KirohaSyncConfig {
             .commit())
     }
 
+    /** Cheap check for hot-path scheduling; avoid decrypting a token for every page. */
+    fun isConfigured(context: Context): Boolean {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        return !prefs.getString(SERVER_URL, null).isNullOrBlank() &&
+            !prefs.getString(SPACE_ID, null).isNullOrBlank() &&
+            prefs.contains(TOKEN) && prefs.contains(IV)
+    }
+
     fun read(context: Context): Value? {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val url = prefs.getString(SERVER_URL, null)?.takeIf(String::isNotBlank) ?: return null
@@ -77,7 +91,9 @@ object KirohaSyncConfig {
 
     fun clear(context: Context) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().clear().commit()
-        WorkManager.getInstance(context).cancelUniqueWork("kiroha-sync")
+        val workManager = WorkManager.getInstance(context)
+        workManager.cancelUniqueWork("kiroha-sync")
+        workManager.cancelUniqueWork("kiroha-sync-periodic")
     }
 
     private fun key(): SecretKey {
@@ -122,8 +138,13 @@ class KirohaSyncJob(context: Context, workerParams: WorkerParameters) : Coroutin
         graph.inject(this)
     }
 
-    override suspend fun doWork(): Result {
-        val config = KirohaSyncConfig.read(applicationContext) ?: return Result.failure()
+    // Periodic and immediate work have different unique names and can otherwise race.
+    override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
+        syncMutex.withLock { syncOnce() }
+    }
+
+    private suspend fun syncOnce(): Result {
+        val config = KirohaSyncConfig.read(applicationContext) ?: return Result.success()
         val device = DeviceRegistry(kiroha.core.AndroidKeyValueStore(applicationContext)).load() ?: return Result.failure()
         val repositoryCursor = database.cursor(config.spaceId, device.deviceId)
         val backend = AndroidHttpSyncBackend(config.serverUrl, config.deviceToken)
@@ -136,23 +157,49 @@ class KirohaSyncJob(context: Context, workerParams: WorkerParameters) : Coroutin
         )
         return try {
             backend.heartbeat(config.spaceId)
-            val legacyPending = journal.pending()
-            val sqlPending = database.pendingEvents()
-            val pending = (sqlPending + legacyPending).distinctBy { it.eventId }
-            val pushed = client.push(pending)
-            if (pushed.isNotEmpty()) {
+            // Both queues are bounded. Avoid allocating the entire offline history.
+            val batchSize = 128
+            for (batch in 0 until 8) {
+                val journalPending = journal.pending(batchSize, device.deviceId)
+                val sqlPending = database.pendingEvents(device.deviceId, batchSize.toLong())
+                val pending = (journalPending + sqlPending).distinctBy { it.eventId }
+                    .sortedBy { it.timestamp }
+                    .take(batchSize)
+                if (pending.isEmpty()) break
+                val pushed = client.push(pending)
+                if (pushed.isEmpty()) break
                 val acknowledged = pushed.map { it.event.eventId }.toSet()
-                journal.acknowledge(acknowledged)
+                // Mark the existing SQL queue first; a retry is safe by event ID.
                 acknowledged.forEach { database.acknowledgeEvent(it) }
+                journal.acknowledge(acknowledged)
             }
-            val pulled = client.pull { }
-            pulled.forEach { pulledEvent ->
-                database.insertRemoteEvent(pulledEvent.event)
-                applyRemoteProgress(pulledEvent.event)
-                applyRemoteDownload(pulledEvent.event)
+            val hasMore = journal.pending(1, device.deviceId).isNotEmpty() ||
+                database.pendingEvents(device.deviceId, 1L).isNotEmpty()
+            // Apply only remote events. Replaying our own download notification as a
+            // remote event would overwrite AVAILABLE_LOCAL and its verified local path.
+            // Commit the cursor only after applying the batch; acknowledge the server last.
+            val cursor = repositoryCursor ?: SyncCursor(config.spaceId, device.deviceId)
+            val pulled = backend.pull(config.spaceId, cursor.revision, batchSize)
+                .sortedBy { it.revision }
+            var appliedRevision = cursor.revision
+            pulled.forEach { envelope ->
+                if (envelope.revision > appliedRevision) {
+                    if (envelope.originDeviceId != device.deviceId && envelope.event.deviceId != device.deviceId) {
+                        database.insertRemoteEvent(envelope.event)
+                        applyRemoteProgress(envelope.event)
+                        applyRemoteDownload(envelope.event)
+                    }
+                    appliedRevision = envelope.revision
+                }
             }
-            database.upsertCursor(client.cursor)
-            Result.success()
+            if (appliedRevision > cursor.revision) {
+                database.upsertCursor(cursor.copy(revision = appliedRevision, updatedAt = System.currentTimeMillis()))
+            }
+            // Retrying an acknowledgement after a lost response is idempotent.
+            if (appliedRevision > 0L) backend.acknowledge(config.spaceId, device.deviceId, appliedRevision)
+            if (hasMore || pulled.size == batchSize) Result.retry() else Result.success()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (_: IOException) {
             Result.retry()
         } catch (_: RuntimeException) {
@@ -229,6 +276,7 @@ class KirohaSyncJob(context: Context, workerParams: WorkerParameters) : Coroutin
 
     companion object {
         private const val UNIQUE_NAME = "kiroha-sync"
+        private val syncMutex = Mutex()
 
         fun enqueue(context: Context) {
             val request = OneTimeWorkRequestBuilder<KirohaSyncJob>()
@@ -241,13 +289,14 @@ class KirohaSyncJob(context: Context, workerParams: WorkerParameters) : Coroutin
 
         /** Coalesces bursts from page/video/download events into one network attempt. */
         fun enqueueDebounced(context: Context) {
+            if (!KirohaSyncConfig.isConfigured(context)) return
             val request = OneTimeWorkRequestBuilder<KirohaSyncJob>()
                 .setInitialDelay(5, TimeUnit.SECONDS)
                 .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
                 .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
                 .addTag(UNIQUE_NAME)
                 .build()
-            WorkManager.getInstance(context).enqueueUniqueWork(UNIQUE_NAME, ExistingWorkPolicy.REPLACE, request)
+            WorkManager.getInstance(context).enqueueUniqueWork(UNIQUE_NAME, ExistingWorkPolicy.KEEP, request)
         }
 
         fun ensurePeriodic(context: Context) {

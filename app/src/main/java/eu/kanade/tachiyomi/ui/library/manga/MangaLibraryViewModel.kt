@@ -121,11 +121,12 @@ class MangaLibraryViewModel(
     // SY <--
 ) : ViewModel() {
 
-    val libraryScrollState = LibraryScrollState()
+    val libraryScrollState = LibraryScrollState(scrollSnapshots)
 
     // Keep the last rendered library while navigation recreates this ViewModel.
     // Database flows still refresh it reactively after returning from the reader.
     private companion object {
+        val scrollSnapshots = LibraryScrollState.Snapshots()
         @Volatile
         var lastRenderedLibrary: RenderedLibrary? = null
     }
@@ -453,6 +454,8 @@ class MangaLibraryViewModel(
             }
             val checkingDownloads = downloadCache.checkLegacyDownloads(libraryMangaList)
             val downloadCounts = HashMap<Long, Int>()
+            // Source names/languages are shared by thousands of titles. Resolve once per source.
+            val sources = HashMap<Long, Pair<String, String>>()
             val entries = libraryMangaList
                 .map { libraryManga ->
                     val manga = libraryManga.manga
@@ -461,14 +464,16 @@ class MangaLibraryViewModel(
                             downloadCache.getCachedDownloadCount(manga)
                         }
                     }
-                    val source = sourceManager.getOrStub(manga.source)
+                    val (sourceName, sourceLanguage) = sources.getOrPut(manga.source) {
+                        sourceManager.getOrStub(manga.source).let { it.name.lowercase() to it.lang }
+                    }
                     MangaLibraryItem(
                         libraryManga = libraryManga,
                         downloadCount = downloaded,
                         unreadCount = libraryManga.unreadCount,
                         isLocal = libraryManga.manga.isLocal(),
-                        sourceName = source.name.lowercase(),
-                        sourceLanguage = source.lang,
+                        sourceName = sourceName,
+                        sourceLanguage = sourceLanguage,
                         badges = MangaLibraryItem.Badges(
                             downloadCount = if (badges.download) {
                                 downloaded
@@ -486,7 +491,7 @@ class MangaLibraryViewModel(
                                 false
                             },
                             sourceLanguage = if (badges.language) {
-                                source.lang
+                                sourceLanguage
                             } else {
                                 ""
                             },
