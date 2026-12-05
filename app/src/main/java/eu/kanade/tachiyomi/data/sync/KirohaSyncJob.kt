@@ -66,6 +66,14 @@ object KirohaSyncConfig {
             .commit())
     }
 
+    /** Cheap check for hot-path scheduling; avoid decrypting a token for every page. */
+    fun isConfigured(context: Context): Boolean {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        return !prefs.getString(SERVER_URL, null).isNullOrBlank() &&
+            !prefs.getString(SPACE_ID, null).isNullOrBlank() &&
+            prefs.contains(TOKEN) && prefs.contains(IV)
+    }
+
     fun read(context: Context): Value? {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val url = prefs.getString(SERVER_URL, null)?.takeIf(String::isNotBlank) ?: return null
@@ -252,6 +260,7 @@ class KirohaSyncJob(context: Context, workerParams: WorkerParameters) : Coroutin
 
         /** Coalesces bursts from page/video/download events into one network attempt. */
         fun enqueueDebounced(context: Context) {
+            if (!KirohaSyncConfig.isConfigured(context)) return
             val request = OneTimeWorkRequestBuilder<KirohaSyncJob>()
                 .setInitialDelay(5, TimeUnit.SECONDS)
                 .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
