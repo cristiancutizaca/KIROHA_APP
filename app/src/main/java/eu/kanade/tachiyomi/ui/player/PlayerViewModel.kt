@@ -639,14 +639,14 @@ class PlayerViewModel(
         val sourceNamespace = currentSource.value?.id?.toString() ?: return
         val itemId = "anime:$sourceNamespace:${episode.url}"
         val event = SyncEvent(
-                eventId = "",
-                entity = SyncEntity.PROGRESS,
-                entityId = itemId,
-                operation = SyncOperation.UPSERT,
-                revision = now,
-                timestamp = now,
-                deviceId = device.deviceId,
-                payload = "itemId=$itemId;episodeId=${episode.id};canonicalId=${episode.url};animeUrl=${currentAnime.value?.url};sourceNamespace=$sourceNamespace;position=${(position * 1000).toLong()};duration=${(duration.value * 1000).toLong()};seen=${episode.seen};kind=${ProgressKind.VIDEO_POSITION}",
+            eventId = "",
+            entity = SyncEntity.PROGRESS,
+            entityId = itemId,
+            operation = SyncOperation.UPSERT,
+            revision = now,
+            timestamp = now,
+            deviceId = device.deviceId,
+            payload = "itemId=$itemId;episodeId=${episode.id};canonicalId=${episode.url};animeUrl=${currentAnime.value?.url};sourceNamespace=$sourceNamespace;position=${(position * 1000).toLong()};duration=${(duration.value * 1000).toLong()};seen=${episode.seen};kind=${ProgressKind.VIDEO_POSITION}",
         )
         lastKirohaProgressAt = now
         lastKirohaProgressEpisode = episode.id
