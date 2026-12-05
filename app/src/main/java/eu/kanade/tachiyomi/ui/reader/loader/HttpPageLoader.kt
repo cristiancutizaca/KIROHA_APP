@@ -22,8 +22,8 @@ import tachiyomi.core.common.util.lang.withIOContext
 import tachiyomi.core.common.util.system.logcat
 import java.io.IOException
 import java.util.concurrent.PriorityBlockingQueue
-import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.min
 
 /**
@@ -83,7 +83,7 @@ internal class HttpPageLoader(
         request
     }
 
-    private fun removeRequest(request: PriorityPage) = synchronized(queueLock) {
+    private fun removeRequest(request: PriorityPage): Unit = synchronized(queueLock) {
         if (queuedByIndex[request.page.index] === request) {
             queuedByIndex.remove(request.page.index)
             queue.remove(request)
@@ -148,7 +148,9 @@ internal class HttpPageLoader(
         suspendCancellableCoroutine<Nothing> { continuation ->
             continuation.invokeOnCancellation {
                 queuedPages.forEach {
-                    if (it.page.status == Page.State.QUEUE) {
+                    // A visible-page request can be shared by another subscriber.
+                    // Only discard speculative prefetch on cancellation.
+                    if (it.priority == PriorityPage.ADJACENT && it.page.status == Page.State.QUEUE) {
                         removeRequest(it)
                     }
                 }
