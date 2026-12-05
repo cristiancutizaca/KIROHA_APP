@@ -60,7 +60,29 @@ class SqliteSyncJournalTest {
         assertEquals(listOf(download, latest), journal.pending(128, "device-a"))
         assertEquals(listOf(other), journal.pending(128, "device-b"))
         journal.append(latest)
+        journal.append(event("late-progress", 2, SyncEntity.PROGRESS))
         assertEquals(3, journal.pending().size)
+    }
+
+    @Test
+    fun committedMigrationIsNotReplayedIfPreferenceCleanupWasInterrupted() {
+        val name = "journal_restart_" + UUID.randomUUID()
+        val store = AndroidKeyValueStore(context, name)
+        val first = event("first", 1)
+        val second = event("second", 2)
+        val legacy = listOf(first, second).joinToString("\n", transform = SyncJournalCodec::encode)
+        store.write("kiroha.sync.journal.v1", legacy)
+        SqliteSyncJournal(context, name, store).use { db ->
+            db.ensureMigrated()
+            db.acknowledge(setOf(first.eventId))
+        }
+        // Simulate a process dying after the DB commit, before preference cleanup.
+        store.write("kiroha.sync.journal.v1", legacy)
+        SqliteSyncJournal(context, name, store).use { db ->
+            db.ensureMigrated()
+            assertEquals(listOf(second), db.pending(128, null))
+        }
+        assertNull(store.read("kiroha.sync.journal.v1"))
     }
 
     @Test
