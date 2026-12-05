@@ -16,7 +16,7 @@ CREATE INDEX kiroha_sync_event_pending_index ON kiroha_sync_event(acknowledged, 
 CREATE INDEX kiroha_sync_event_entity_index ON kiroha_sync_event(entity, entity_id, revision);
 
 getPendingKirohaSyncEvents:
-SELECT * FROM kiroha_sync_event WHERE acknowledged = 0 ORDER BY timestamp ASC;
+SELECT * FROM kiroha_sync_event WHERE acknowledged = 0 AND device_id = :deviceId ORDER BY timestamp ASC, event_id ASC LIMIT :batchSize;
 
 insertKirohaSyncEvent:
 INSERT OR IGNORE INTO kiroha_sync_event(event_id, entity, entity_id, operation, revision, timestamp, device_id, payload, acknowledged)
