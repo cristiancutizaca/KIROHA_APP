@@ -625,7 +625,14 @@ class ReaderViewModel(
             if (completedChapter) {
                 updateChapterProgressOnComplete(readerChapter)
             }
-            appendKirohaProgress(readerChapter, pageIndex)
+            try {
+                appendKirohaProgress(readerChapter, pageIndex)
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                // Local chapter progress is already durable; a sync storage failure must not close the reader.
+                logcat(LogPriority.ERROR, error) { "Kiroha progress journal write failed" }
+            }
         }
     }
 
