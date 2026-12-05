@@ -136,15 +136,24 @@ class KirohaSyncJob(context: Context, workerParams: WorkerParameters) : Coroutin
         )
         return try {
             backend.heartbeat(config.spaceId)
-            val legacyPending = journal.pending()
-            val sqlPending = database.pendingEvents()
-            val pending = (sqlPending + legacyPending).distinctBy { it.eventId }
-            val pushed = client.push(pending)
-            if (pushed.isNotEmpty()) {
+            // Both queues are bounded. Avoid allocating the entire offline history.
+            val batchSize = 128
+            for (batch in 0 until 8) {
+                val journalPending = journal.pending(batchSize, device.deviceId)
+                val sqlPending = database.pendingEvents(device.deviceId, batchSize.toLong())
+                val pending = (journalPending + sqlPending).distinctBy { it.eventId }
+                    .sortedBy { it.timestamp }
+                    .take(batchSize)
+                if (pending.isEmpty()) break
+                val pushed = client.push(pending)
+                if (pushed.isEmpty()) break
                 val acknowledged = pushed.map { it.event.eventId }.toSet()
-                journal.acknowledge(acknowledged)
+                // Mark the existing SQL queue first; a retry is safe by event ID.
                 acknowledged.forEach { database.acknowledgeEvent(it) }
+                journal.acknowledge(acknowledged)
             }
+            val hasMore = journal.pending(1, device.deviceId).isNotEmpty() ||
+                database.pendingEvents(device.deviceId, 1L).isNotEmpty()
             val pulled = client.pull { }
             pulled.forEach { pulledEvent ->
                 database.insertRemoteEvent(pulledEvent.event)
@@ -152,7 +161,9 @@ class KirohaSyncJob(context: Context, workerParams: WorkerParameters) : Coroutin
                 applyRemoteDownload(pulledEvent.event)
             }
             database.upsertCursor(client.cursor)
-            Result.success()
+            if (hasMore) Result.retry() else Result.success()
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (_: IOException) {
             Result.retry()
         } catch (_: RuntimeException) {
@@ -247,7 +258,7 @@ class KirohaSyncJob(context: Context, workerParams: WorkerParameters) : Coroutin
                 .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
                 .addTag(UNIQUE_NAME)
                 .build()
-            WorkManager.getInstance(context).enqueueUniqueWork(UNIQUE_NAME, ExistingWorkPolicy.REPLACE, request)
+            WorkManager.getInstance(context).enqueueUniqueWork(UNIQUE_NAME, ExistingWorkPolicy.KEEP, request)
         }
 
         fun ensurePeriodic(context: Context) {
