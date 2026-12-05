@@ -67,7 +67,9 @@ import kiroha.core.SyncEntity
 import kiroha.core.SyncEvent
 import kiroha.core.SyncOperation
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -77,6 +79,9 @@ import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import logcat.LogPriority
 import tachiyomi.core.common.preference.toggle
 import tachiyomi.core.common.util.lang.launchIO
@@ -149,6 +154,8 @@ class ReaderViewModel(
         fun create(@Assisted savedState: SavedStateHandle): ReaderViewModel
     }
 
+    // Page callbacks arrive in display order; persist them in that order rather than racing IO workers.
+    private val progressWriteMutex = Mutex()
     private val mutableState = MutableStateFlow(State())
     val state = mutableState.asStateFlow()
 
@@ -511,9 +518,23 @@ class ReaderViewModel(
         chapterPageIndex = page.index
         selectedChapter.requestedPage = page.index
 
-        // Save last page read and mark as read if needed
-        viewModelScope.launchNonCancellable {
-            updateChapterProgress(selectedChapter, page)
+        // Update the displayed page immediately, and serialize only persistent writes.
+        mutableState.update { it.copy(currentPage = page.index + 1) }
+        val pageIndex = page.index
+        val completedChapter = pages.lastIndex == pageIndex
+        val shouldPersist = !incognitoMode && page.status != Page.State.ERROR
+        if (shouldPersist) {
+            // Acquire the mutex in callback order before dispatching to IO. Retain saves
+            // already queued when the reader closes, as with the previous non-cancellable writes.
+            viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
+                withContext(NonCancellable) {
+                    progressWriteMutex.withLock {
+                        withContext(Dispatchers.IO) {
+                            updateChapterProgress(selectedChapter, pageIndex, completedChapter)
+                        }
+                    }
+                }
+            }
         }
 
         if (selectedChapter != getCurrentChapter()) {
@@ -598,41 +619,37 @@ class ReaderViewModel(
      * Saves the chapter progress (last read page and whether it's read)
      * if incognito mode isn't on.
      */
-    private suspend fun updateChapterProgress(readerChapter: ReaderChapter, page: Page) {
-        val pageIndex = page.index
-
-        mutableState.update {
-            it.copy(currentPage = pageIndex + 1)
+    private suspend fun updateChapterProgress(
+        readerChapter: ReaderChapter,
+        pageIndex: Int,
+        completedChapter: Boolean,
+    ) {
+        // Read/error eligibility and completion were snapshotted at the page callback.
+        readerChapter.chapter.last_page_read = pageIndex
+        if (completedChapter) {
+            // Publish the read flag to the database BEFORE optional duplicate
+            // chapter tracking. The library's "unread only" filter observes
+            // this database value and should react as soon as reading ends.
+            readerChapter.chapter.read = true
         }
-        if (!incognitoMode && page.status != Page.State.ERROR) {
-            readerChapter.chapter.last_page_read = pageIndex
 
-            val completedChapter = readerChapter.pages?.lastIndex == pageIndex
-            if (completedChapter) {
-                // Publish the read flag to the database BEFORE optional duplicate
-                // chapter tracking. The library's "unread only" filter observes
-                // this database value and should react as soon as reading ends.
-                readerChapter.chapter.read = true
-            }
-
-            updateChapter.await(
-                ChapterUpdate(
-                    id = readerChapter.chapter.id!!,
-                    read = readerChapter.chapter.read,
-                    lastPageRead = readerChapter.chapter.last_page_read.toLong(),
-                ),
-            )
-            if (completedChapter) {
-                updateChapterProgressOnComplete(readerChapter)
-            }
-            try {
-                appendKirohaProgress(readerChapter, pageIndex)
-            } catch (cancelled: kotlinx.coroutines.CancellationException) {
-                throw cancelled
-            } catch (error: Exception) {
-                // Local chapter progress is already durable; a sync storage failure must not close the reader.
-                logcat(LogPriority.ERROR, error) { "Kiroha progress journal write failed" }
-            }
+        updateChapter.await(
+            ChapterUpdate(
+                id = readerChapter.chapter.id!!,
+                read = readerChapter.chapter.read,
+                lastPageRead = readerChapter.chapter.last_page_read.toLong(),
+            ),
+        )
+        if (completedChapter) {
+            updateChapterProgressOnComplete(readerChapter)
+        }
+        try {
+            appendKirohaProgress(readerChapter, pageIndex)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            // Local chapter progress is already durable; a sync storage failure must not close the reader.
+            logcat(LogPriority.ERROR, error) { "Kiroha progress journal write failed" }
         }
     }
 
