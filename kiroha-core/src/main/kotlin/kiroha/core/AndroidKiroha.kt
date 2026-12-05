@@ -196,10 +196,17 @@ internal class SqliteSyncJournal(
         val db = writableDatabase
         db.beginTransaction()
         try {
+            val replaceable = event.entity == SyncEntity.PROGRESS && event.operation == SyncOperation.UPSERT
+            // Reader and player callbacks may arrive out of order on IO workers.
+            // A newer pending snapshot already subsumes an older one.
+            if (replaceable && hasNewerPendingProgress(db, event)) {
+                db.setTransactionSuccessful()
+                return
+            }
             val inserted = insert(db, event, SyncJournalCodec.encode(event))
             // Only progress UPSERTs are replaceable snapshots. Keep the latest event ID
             // and never discard download, delete, history or other journal operations.
-            if (inserted && event.entity == SyncEntity.PROGRESS && event.operation == SyncOperation.UPSERT) {
+            if (inserted && replaceable) {
                 db.delete(
                     "pending_event",
                     "device_id = ? AND entity = ? AND entity_id = ? AND operation = ? AND revision <= ? AND timestamp <= ? AND event_id != ?",
@@ -241,6 +248,17 @@ internal class SqliteSyncJournal(
             db.endTransaction()
         }
     }
+
+    private fun hasNewerPendingProgress(db: SQLiteDatabase, event: SyncEvent): Boolean = db.query(
+        "pending_event",
+        arrayOf("event_id"),
+        "device_id = ? AND entity = ? AND entity_id = ? AND operation = ? AND (revision > ? OR (revision = ? AND timestamp > ?))",
+        arrayOf(
+            event.deviceId, event.entity.name, event.entityId, event.operation.name,
+            event.revision.toString(), event.revision.toString(), event.timestamp.toString(),
+        ),
+        null, null, null, "1",
+    ).use { it.moveToFirst() }
 
     private fun insert(db: SQLiteDatabase, event: SyncEvent, encoded: String): Boolean {
         val row = ContentValues().apply {
