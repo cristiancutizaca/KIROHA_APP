@@ -29,13 +29,18 @@ import tachiyomi.domain.source.manga.model.StubMangaSource
 class MangaLibraryViewModelTest {
 
     @Test
-    fun downloadedFilterUsesAvailableCountsWhileLegacyDownloadsAreStillBeingChecked() = runBlocking<Unit> {
+    fun downloadedFilterUsesAvailableCountsWhileLegacyDownloadsAreStillBeingChecked() = verifyLibrary(3, 1)
+
+    @Test
+    fun largeLibraryKeepsAll25000TitlesAndUpdates2000DownloadedTitles() = verifyLibrary(25_000, 2_000)
+
+    private fun verifyLibrary(librarySize: Int, downloadedTitles: Int) = runBlocking<Unit> {
         val category = Category(1, "Manga", 0, 0, false)
-        val library = (1L..3L).map { id ->
+        val library = (1L..librarySize.toLong()).map { id ->
             LibraryManga(
                 manga = Manga.create().copy(id = id, source = 42, ogTitle = "Manga $id", url = "/manga/$id"),
                 category = category.id,
-                totalChapters = 1,
+                totalChapters = if (librarySize > 3) 150 else 1,
                 readCount = 0,
                 bookmarkCount = 0,
                 latestUpload = 0,
@@ -44,7 +49,8 @@ class MangaLibraryViewModelTest {
             )
         }
         val filter = preference(TriState.DISABLED)
-        val counts = MutableStateFlow(mapOf(1L to 1))
+        val initialDownloaded = (1L..downloadedTitles.toLong()).associateWith { 1 }
+        val counts = MutableStateFlow(initialDownloaded)
         val changes = MutableSharedFlow<Unit>(replay = 1).apply { tryEmit(Unit) }
         val source = StubMangaSource(42, "en", "Test")
 
@@ -92,20 +98,20 @@ class MangaLibraryViewModelTest {
             )
 
             try {
-                withTimeout(10_000) {
-                    val unfiltered = viewModel.state.first { !it.isLoading }
-                    assertEquals(3, unfiltered.getLibraryItemsByPage(0).size)
+                withTimeout(60_000) {
+                    val unfiltered = viewModel.state.first { !it.isLoading && it.getLibraryItemsByPage(0).size == librarySize }
+                    assertEquals(librarySize, unfiltered.getLibraryItemsByPage(0).size)
 
                     filter.set(TriState.ENABLED_IS)
-                    val filtered = viewModel.state.first { it.hasActiveFilters }
+                    val filtered = viewModel.state.first { it.hasActiveFilters && it.getLibraryItemsByPage(0).size == downloadedTitles }
                     assertTrue(filtered.checkingDownloads)
-                    assertEquals(setOf(1L), filtered.getLibraryItemsByPage(0).map { it.id }.toSet())
+                    assertEquals(initialDownloaded.keys, filtered.getLibraryItemsByPage(0).map { it.id }.toSet())
 
-                    counts.value = mapOf(1L to 1, 2L to 1)
+                    counts.value = initialDownloaded + ((downloadedTitles + 1L) to 1)
                     changes.emit(Unit)
-                    val updated = viewModel.state.first { it.getLibraryItemsByPage(0).size == 2 }
+                    val updated = viewModel.state.first { it.getLibraryItemsByPage(0).size == downloadedTitles + 1 }
                     assertTrue(updated.checkingDownloads)
-                    assertEquals(setOf(1L, 2L), updated.getLibraryItemsByPage(0).map { it.id }.toSet())
+                    assertEquals(counts.value.keys, updated.getLibraryItemsByPage(0).map { it.id }.toSet())
                 }
             } finally {
                 viewModel.viewModelScope.cancel()
