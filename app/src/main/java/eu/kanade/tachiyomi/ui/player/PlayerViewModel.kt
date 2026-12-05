@@ -627,18 +627,18 @@ class PlayerViewModel(
     }
 
     private var lastKirohaProgressAt = 0L
+    private var lastKirohaProgressEpisode: Long? = null
 
+    @Synchronized
     private fun appendKirohaVideoProgress(position: Float, force: Boolean = false) {
         val episode = currentEpisode.value ?: return
         if (episode.id == null || isNetworkStreamSession) return
         val now = System.currentTimeMillis()
-        if (!force && now - lastKirohaProgressAt < 20_000L) return
-        lastKirohaProgressAt = now
+        if (!force && lastKirohaProgressEpisode == episode.id && now - lastKirohaProgressAt < 20_000L) return
         val device = DeviceRegistry(AndroidKeyValueStore(context)).load() ?: return
         val sourceNamespace = currentSource.value?.id?.toString() ?: return
         val itemId = "anime:$sourceNamespace:${episode.url}"
-        LocalSyncJournal(AndroidKeyValueStore(context)).append(
-            SyncEvent(
+        val event = SyncEvent(
                 eventId = "",
                 entity = SyncEntity.PROGRESS,
                 entityId = itemId,
@@ -647,9 +647,20 @@ class PlayerViewModel(
                 timestamp = now,
                 deviceId = device.deviceId,
                 payload = "itemId=$itemId;episodeId=${episode.id};canonicalId=${episode.url};animeUrl=${currentAnime.value?.url};sourceNamespace=$sourceNamespace;position=${(position * 1000).toLong()};duration=${(duration.value * 1000).toLong()};seen=${episode.seen};kind=${ProgressKind.VIDEO_POSITION}",
-            ),
         )
-        eu.kanade.tachiyomi.data.sync.KirohaSyncJob.enqueueDebounced(context)
+        lastKirohaProgressAt = now
+        lastKirohaProgressEpisode = episode.id
+        // The event is snapshotted before dispatch; never perform SQLite writes on playback UI callbacks.
+        viewModelScope.launchNonCancellable {
+            try {
+                LocalSyncJournal(AndroidKeyValueStore(context)).append(event)
+                eu.kanade.tachiyomi.data.sync.KirohaSyncJob.enqueueDebounced(context)
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                logcat(LogPriority.ERROR, error) { "Kiroha video progress journal write failed" }
+            }
+        }
     }
 
     private var lastThumbnailFetch = 0L
@@ -1900,7 +1911,7 @@ class PlayerViewModel(
             }
         }
 
-        saveWatchingProgress(currentEp)
+        saveWatchingProgress(currentEp, forceSync = false)
 
         val inDownloadRange = seconds.toDouble() / totalSeconds > 0.35
         if (inDownloadRange) {
@@ -1985,11 +1996,11 @@ class PlayerViewModel(
     /**
      * Called when episode is changed in player or when activity is paused.
      */
-    private fun saveWatchingProgress(episode: Episode) {
+    private fun saveWatchingProgress(episode: Episode, forceSync: Boolean = true) {
         viewModelScope.launchNonCancellable {
             saveEpisodeProgress(episode)
             saveEpisodeHistory(episode)
-            appendKirohaVideoProgress(_pos.value, force = true)
+            if (forceSync) appendKirohaVideoProgress(_pos.value, force = true)
         }
     }
 
