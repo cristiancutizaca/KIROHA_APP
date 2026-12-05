@@ -4,11 +4,11 @@ import android.content.Context
 import android.content.pm.ServiceInfo
 import android.os.Build
 import androidx.lifecycle.asFlow
-import androidx.work.CoroutineWorker
 import androidx.work.Constraints
-import androidx.work.NetworkType
+import androidx.work.CoroutineWorker
 import androidx.work.ExistingWorkPolicy
 import androidx.work.ForegroundInfo
+import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
@@ -20,7 +20,7 @@ import eu.kanade.tachiyomi.util.system.NetworkState
 import eu.kanade.tachiyomi.util.system.activeNetworkState
 import eu.kanade.tachiyomi.util.system.networkStateFlow
 import eu.kanade.tachiyomi.util.system.notificationBuilder
-import eu.kanade.tachiyomi.util.system.setForegroundSafely
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -28,8 +28,10 @@ import kotlinx.coroutines.flow.combineTransform
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
+import logcat.LogPriority
 import mihon.app.di.AppGraph
 import mihon.core.metro.metroGraph
+import tachiyomi.core.common.util.system.logcat
 import tachiyomi.domain.download.service.DownloadPreferences
 
 /**
@@ -52,6 +54,8 @@ class MangaDownloadJob(context: Context, workerParams: WorkerParameters) : Corou
         val notification = applicationContext.notificationBuilder(Notifications.CHANNEL_DOWNLOADER_PROGRESS) {
             setContentTitle(applicationContext.getString(R.string.download_notifier_downloader_title))
             setSmallIcon(android.R.drawable.stat_sys_download)
+            setOngoing(true)
+            setOnlyAlertOnce(true)
         }.build()
         return ForegroundInfo(
             Notifications.ID_DOWNLOAD_CHAPTER_PROGRESS,
@@ -75,10 +79,25 @@ class MangaDownloadJob(context: Context, workerParams: WorkerParameters) : Corou
         if (!networkCheck) {
             return if (downloadManager.queueState.value.isNotEmpty()) Result.retry() else Result.success()
         }
+        if (downloadManager.queueState.value.isEmpty()) return Result.success()
+
+        // Promote before starting network/file work. Starting transfers first and
+        // silently ignoring a rejected promotion leaves the process unprotected
+        // when the user immediately switches apps or turns off the screen.
+        try {
+            setForeground(getForegroundInfo())
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: IllegalStateException) {
+            logcat(LogPriority.WARN, error) { "Download foreground promotion rejected; retrying" }
+            return Result.retry()
+        } catch (error: SecurityException) {
+            logcat(LogPriority.ERROR, error) { "Download foreground permission rejected; retrying" }
+            return Result.retry()
+        }
+
         downloadManager.registerDownloadWorker(id)
         if (!downloadManager.downloaderStart()) return Result.success()
-
-        setForegroundSafely()
 
         return coroutineScope {
             val networkMonitor = combineTransform(

@@ -11,6 +11,7 @@ import eu.kanade.tachiyomi.data.download.manga.model.MangaDownload
 import eu.kanade.tachiyomi.data.notification.NotificationHandler
 import eu.kanade.tachiyomi.data.notification.NotificationReceiver
 import eu.kanade.tachiyomi.data.notification.Notifications
+import eu.kanade.tachiyomi.source.model.Page
 import eu.kanade.tachiyomi.util.lang.chop
 import eu.kanade.tachiyomi.util.system.cancelNotification
 import eu.kanade.tachiyomi.util.system.notificationBuilder
@@ -72,7 +73,10 @@ class MangaDownloadNotifier(
      *
      * @param download download object containing download information.
      */
+    @Synchronized
     fun onProgressChange(download: MangaDownload) {
+        val pages = download.pages ?: return
+        val downloadedImages = pages.count { it.status == Page.State.READY }
         with(progressNotificationBuilder) {
             if (!isDownloading) {
                 setSmallIcon(android.R.drawable.stat_sys_download)
@@ -95,8 +99,8 @@ class MangaDownloadNotifier(
 
             val downloadingProgressText = context.stringResource(
                 MR.strings.chapter_downloading_progress,
-                download.downloadedImages,
-                download.pages!!.size,
+                downloadedImages,
+                pages.size,
             )
 
             if (preferences.hideNotificationContent.get()) {
@@ -113,7 +117,7 @@ class MangaDownloadNotifier(
                 setContentText(downloadingProgressText)
             }
 
-            setProgress(download.pages!!.size, download.downloadedImages, false)
+            setProgress(pages.size, downloadedImages, false)
             setOngoing(true)
 
             show(Notifications.ID_DOWNLOAD_CHAPTER_PROGRESS)

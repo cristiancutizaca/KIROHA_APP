@@ -87,6 +87,12 @@ class MangaDownloadManager(
         }
     }
 
+    fun resumePendingDownloads() {
+        if (!downloader.isRunning && hasAutoResumeWork()) {
+            MangaDownloadJob.start(context)
+        }
+    }
+
     fun startDownloads() {
         if (downloader.isRunning) return
 

@@ -95,6 +95,12 @@ class AnimeDownloadManager(
         }
     }
 
+    fun resumePendingDownloads() {
+        if (!downloader.isRunning && hasAutoResumeWork()) {
+            AnimeDownloadJob.start(context)
+        }
+    }
+
     fun startDownloads() {
         if (downloader.isRunning) return
 

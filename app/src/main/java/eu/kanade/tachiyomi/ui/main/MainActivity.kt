@@ -750,8 +750,16 @@ class MainActivity : BaseActivity() {
     }
 
     override fun onPause() {
-        if (!isChangingConfigurations) saveLastPosition()
-        super.onPause()
+        try {
+            if (!isChangingConfigurations) saveLastPosition()
+        } catch (error: Exception) {
+            // A failed session snapshot must not crash the activity during a task switch.
+            logcat(LogPriority.ERROR, error) { "Failed to save Kiroha session on pause" }
+            // Avoid restoring stale or potentially private navigation state.
+            resumeSession.clear()
+        } finally {
+            super.onPause()
+        }
     }
 
     override fun onStop() {

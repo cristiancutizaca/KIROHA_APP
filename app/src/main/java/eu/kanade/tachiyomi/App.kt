@@ -385,6 +385,32 @@ class App : Application(), DefaultLifecycleObserver, SingletonImageLoader.Factor
 
         val scope = ProcessLifecycleOwner.get().lifecycleScope
 
+        // Keep local diagnostic evidence of process death, including OS kills
+        // which cannot be caught by the app's uncaught exception handler.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && packageName == getProcessName()) {
+            scope.launch(Dispatchers.IO) {
+                try {
+                    val manager = getSystemService(ActivityManager::class.java)
+                    val exit = manager?.getHistoricalProcessExitReasons(null, 0, 8)
+                        ?.firstOrNull { it.processName == packageName }
+                    if (exit != null) {
+                        getSharedPreferences("kiroha_debug_lifecycle", MODE_PRIVATE).edit()
+                            .putInt("last_exit_reason", exit.reason)
+                            .putInt("last_exit_status", exit.status)
+                            .putLong("last_exit_at", exit.timestamp)
+                            .putLong("last_exit_pss_kb", exit.pss)
+                            .apply()
+                        logcat(LogPriority.INFO) {
+                            "Previous Kiroha process exit: reason=${exit.reason}, status=${exit.status}, pss=${exit.pss} KB"
+                        }
+                    }
+                } catch (error: Exception) {
+                    if (error is kotlinx.coroutines.CancellationException) throw error
+                    logcat(LogPriority.WARN, error) { "Unable to read previous process exit" }
+                }
+            }
+        }
+
         // Resume durable, unpaused queues once their on-disk records are loaded.
         // This is scheduled off the UI thread and never wipes a queue after a crash.
         if (packageName == getProcessName()) {
@@ -392,8 +418,8 @@ class App : Application(), DefaultLifecycleObserver, SingletonImageLoader.Factor
                 try {
                     mangaDownloadManager.awaitQueueRestoration()
                     animeDownloadManager.awaitQueueRestoration()
-                    if (mangaDownloadManager.hasAutoResumeWork()) mangaDownloadManager.startDownloads()
-                    if (animeDownloadManager.hasAutoResumeWork()) animeDownloadManager.startDownloads()
+                    mangaDownloadManager.resumePendingDownloads()
+                    animeDownloadManager.resumePendingDownloads()
                 } catch (cancelled: kotlinx.coroutines.CancellationException) {
                     throw cancelled
                 } catch (error: Exception) {
