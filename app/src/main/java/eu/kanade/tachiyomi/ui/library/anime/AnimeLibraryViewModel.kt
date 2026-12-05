@@ -122,7 +122,11 @@ class AnimeLibraryViewModel(
     // SY <--
 ) : ViewModel() {
 
-    val libraryScrollState = LibraryScrollState()
+    private companion object {
+        val scrollSnapshots = LibraryScrollState.Snapshots()
+    }
+
+    val libraryScrollState = LibraryScrollState(scrollSnapshots)
 
     val state: StateFlow<AnimeLibraryViewModel.State>
         field = MutableStateFlow<AnimeLibraryViewModel.State>(State())
@@ -141,7 +145,7 @@ class AnimeLibraryViewModel(
                 Pair<Int, AnimeLibrarySort>,
                 AnimeLibraryMap,
                 >(
-                state.map { it.searchQuery }.debounce(0.25.seconds),
+                state.map { it.searchQuery }.distinctUntilChanged().debounce(0.25.seconds),
                 getLibraryFlow(),
                 getTracksPerAnime.subscribe(),
                 combine<Map<Long, TriState>, Unit, Pair<Map<Long, TriState>, Unit>>(
