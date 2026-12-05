@@ -76,6 +76,7 @@ fun AnimeLibraryPager(
             }
 
             val position = scrollState.forCategory(groupType, category.id, searchQuery)
+            scrollState.Observe(groupType, category.id, searchQuery, position)
             val displayMode by getDisplayMode(page)
             val configuration = LocalConfiguration.current
             val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
