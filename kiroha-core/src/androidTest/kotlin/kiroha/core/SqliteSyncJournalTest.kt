@@ -86,6 +86,36 @@ class SqliteSyncJournalTest {
     }
 
     @Test
+    fun importsLegacyJournalLargerThanTenMiBAndPreservesMalformedRows() {
+        val name = "journal_large_" + UUID.randomUUID()
+        val store = AndroidKeyValueStore(context, name)
+        val total = 12_000
+        val payload = "x".repeat(800)
+        val legacy = buildString {
+            for (index in 1..total) {
+                append(SyncJournalCodec.encode(event("large-$index", index.toLong()).copy(payload = payload)))
+                append('\n')
+            }
+            append("invalid-legacy-record")
+        }
+        assertTrue(legacy.length > 10 * 1024 * 1024)
+        store.write("kiroha.sync.journal.v1", legacy)
+        SqliteSyncJournal(context, name, store).use { db ->
+            db.ensureMigrated()
+            assertNull(store.read("kiroha.sync.journal.v1"))
+            assertEquals(128, db.pending(128, "device-a").size)
+            db.readableDatabase.rawQuery("SELECT count(*) FROM pending_event", null).use { cursor ->
+                assertTrue(cursor.moveToFirst())
+                assertEquals(total, cursor.getInt(0))
+            }
+            db.readableDatabase.rawQuery("SELECT encoded FROM legacy_rejected", null).use { cursor ->
+                assertTrue(cursor.moveToFirst())
+                assertEquals("invalid-legacy-record", cursor.getString(0))
+            }
+        }
+    }
+
+    @Test
     fun concurrentWritersKeepDistinctEventsAndBoundedReads() {
         val store = store()
         val pool = Executors.newFixedThreadPool(8)
