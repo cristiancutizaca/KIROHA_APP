@@ -289,8 +289,10 @@ class MangaViewModel(
 
             // Fetch info-chapters when needed
             if (viewModelScope.isActive) {
-                if (needRefreshInfo || needRefreshChapter) {
-                    fetchMangaAndChaptersFromSource()
+                when {
+                    needRefreshInfo && needRefreshChapter -> fetchMangaAndChaptersFromSource()
+                    needRefreshChapter -> fetchChaptersFromSource()
+                    needRefreshInfo -> fetchMangaFromSource()
                 }
             }
 
@@ -425,6 +427,7 @@ class MangaViewModel(
                 }
             }
         } catch (e: Throwable) {
+            if (e is CancellationException) throw e
             if (e is HttpException && e.code == 103) return
             val message = if (e is NoChaptersException || e is UnsupportedOperationException) {
                 context.stringResource(MR.strings.no_chapters_error)
@@ -460,6 +463,7 @@ class MangaViewModel(
         } catch (e: UnsupportedOperationException) {
             // Ignore if source does not implement/support mangaDetailsRequest
         } catch (e: Throwable) {
+            if (e is CancellationException) throw e
             // Ignore early hints "errors" that aren't handled by OkHttp
             if (e is HttpException && e.code == 103) return
 
@@ -851,6 +855,7 @@ class MangaViewModel(
                 }
             }
         } catch (e: Throwable) {
+            if (e is CancellationException) throw e
             val message = if (e is NoChaptersException || e is UnsupportedOperationException) {
                 context.stringResource(MR.strings.no_chapters_error)
             } else {

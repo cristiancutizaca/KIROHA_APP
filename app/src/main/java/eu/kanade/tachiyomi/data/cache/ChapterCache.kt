@@ -118,7 +118,9 @@ class ChapterCache(
      */
     fun isImageInCache(imageUrl: String): Boolean {
         return try {
-            diskCache.get(DiskUtil.hashKeyForDisk(imageUrl)).use { it != null }
+            diskCache.get(DiskUtil.hashKeyForDisk(imageUrl)).use { snapshot ->
+                snapshot != null && snapshot.getLength(0) > 0L
+            }
         } catch (_: IOException) {
             false
         }
@@ -149,14 +151,24 @@ class ChapterCache(
         var editor: DiskLruCache.Editor? = null
 
         try {
+            val body = response.body
+            val contentType = body.contentType()
+            if (!response.isSuccessful || body.contentLength() == 0L ||
+                contentType?.let { it.type == "text" && it.subtype == "html" } == true ||
+                contentType?.let { it.type == "application" && it.subtype == "json" } == true
+            ) {
+                throw IOException("The source did not return an image")
+            }
+            val source = body.source()
+            if (source.exhausted()) throw IOException("The source returned an empty image")
+
             // Get editor from md5 key.
             val key = DiskUtil.hashKeyForDisk(imageUrl)
-            editor = diskCache.edit(key) ?: return
+            editor = diskCache.edit(key) ?: throw IOException("The image cache entry is busy")
 
             // Get OutputStream and write image with Okio.
-            response.body.source().saveTo(editor.newOutputStream(0))
+            source.saveTo(editor.newOutputStream(0))
 
-            diskCache.flush()
             editor.commit()
         } finally {
             response.body.close()

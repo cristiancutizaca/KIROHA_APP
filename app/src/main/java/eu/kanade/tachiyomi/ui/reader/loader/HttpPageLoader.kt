@@ -18,8 +18,11 @@ import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.suspendCancellableCoroutine
+import logcat.LogPriority
 import tachiyomi.core.common.util.lang.launchIO
 import tachiyomi.core.common.util.lang.withIOContext
+import tachiyomi.core.common.util.system.logcat
+import java.io.IOException
 import java.util.concurrent.PriorityBlockingQueue
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.min
@@ -68,17 +71,23 @@ internal class HttpPageLoader(
     override var isLocal: Boolean = false
 
     /**
-     * Returns the page list for a chapter. It tries to return the page list from the local cache,
-     * otherwise fallbacks to network.
+     * Refresh online page lists to avoid reusing incomplete lists or expired image URLs.
+     * Keep the cached list as a fallback when the source is unreachable.
      */
     override suspend fun getPages(): List<ReaderPage> {
         val pages = try {
-            chapterCache.getPageListFromCache(chapter.chapter.toDomainChapter()!!)
-        } catch (e: Throwable) {
-            if (e is CancellationException) {
+            source.getPageList(chapter.chapter).ifEmpty {
+                throw IOException("The source returned an empty page list")
+            }
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            logcat(LogPriority.WARN, e) { "Could not refresh online page list" }
+            try {
+                chapterCache.getPageListFromCache(chapter.chapter.toDomainChapter()!!).ifEmpty { throw e }
+            } catch (cacheError: Exception) {
+                if (cacheError is CancellationException) throw cacheError
                 throw e
             }
-            source.getPageList(chapter.chapter)
         }
         return pages.mapIndexed { index, page ->
             // Don't trust sources and use our own indexing
@@ -188,22 +197,56 @@ internal class HttpPageLoader(
                 page.status = Page.State.LOAD_PAGE
                 page.imageUrl = source.getImageUrl(page)
             }
-            val imageUrl = page.imageUrl!!
+            try {
+                loadImage(page, force)
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                if (!force) throw e
 
-            if (force || !chapterCache.isImageInCache(imageUrl)) {
-                page.status = Page.State.DOWNLOAD_IMAGE
-                val imageResponse = source.getImage(page, dataSaver)
-                chapterCache.putImageToCache(imageUrl, imageResponse)
+                // A manual retry can recover signed URLs that expired while reading.
+                val freshPages = source.getPageList(chapter.chapter)
+                val oldPages = chapter.pages.orEmpty()
+                val freshPage = freshPages.getOrNull(page.index)
+                    ?.takeIf { freshPages.size == oldPages.size && it.url == page.url }
+                    ?: throw e
+                page.imageUrl = freshPage.imageUrl
+                if (page.imageUrl.isNullOrEmpty()) {
+                    page.status = Page.State.LOAD_PAGE
+                    page.imageUrl = source.getImageUrl(page)
+                }
+                loadImage(page, force = true)
             }
-
-            page.stream = { chapterCache.getImageFile(imageUrl).inputStream() }
-            page.status = Page.State.READY
-        } catch (e: Throwable) {
+        } catch (e: Exception) {
             page.status = Page.State.ERROR
-            if (e is CancellationException) {
-                throw e
+            if (e is CancellationException) throw e
+            logcat(LogPriority.WARN, e) { "Could not load reader page ${page.number}" }
+        }
+    }
+
+    private suspend fun loadImage(page: ReaderPage, force: Boolean) {
+        val imageUrl = page.imageUrl?.takeIf { it.isNotBlank() }
+            ?: throw IOException("The source returned an empty image URL")
+
+        if (force || !chapterCache.isImageInCache(imageUrl)) {
+            page.status = Page.State.DOWNLOAD_IMAGE
+            if (force || dataSaver === DataSaver.NoOp) {
+                chapterCache.putImageToCache(imageUrl, source.getImage(page))
+            } else {
+                try {
+                    chapterCache.putImageToCache(imageUrl, source.getImage(page, dataSaver))
+                } catch (e: Exception) {
+                    if (e is CancellationException) throw e
+                    // Some sources require cookies or headers that an image proxy cannot use.
+                    chapterCache.putImageToCache(imageUrl, source.getImage(page))
+                }
             }
         }
+
+        if (!chapterCache.isImageInCache(imageUrl)) {
+            throw IOException("The reader image was not saved")
+        }
+        page.stream = { chapterCache.getImageFile(imageUrl).inputStream() }
+        page.status = Page.State.READY
     }
 }
 
