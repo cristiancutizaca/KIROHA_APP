@@ -287,8 +287,10 @@ internal object SyncJournalCodec {
     ).joinToString("\t", transform = ::encodePart)
 
     fun decode(value: String): SyncEvent? = try {
-        val fields = value.split('\t').map(::decodePart)
-        require(fields.size == 8)
+        // Reject malformed legacy rows before decoding; never allocate an unbounded field list.
+        val encodedFields = value.split('\t', limit = 9)
+        require(encodedFields.size == 8)
+        val fields = encodedFields.map(::decodePart)
         SyncEvent(
             eventId = fields[0], entity = SyncEntity.valueOf(fields[1]), entityId = fields[2],
             operation = SyncOperation.valueOf(fields[3]), revision = fields[4].toLong(),
