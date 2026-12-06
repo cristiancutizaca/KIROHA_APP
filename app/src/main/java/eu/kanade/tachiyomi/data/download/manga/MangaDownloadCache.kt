@@ -70,7 +70,6 @@ import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.time.Duration.Companion.hours
-import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import eu.kanade.tachiyomi.data.download.manga.LegacyMangaIndex.Key as LegacyMangaKey
 
@@ -215,7 +214,10 @@ class MangaDownloadCache(
         legacyLibraryUpdates.receiveAsFlow()
             .onEach {
                 _changes.trySend(Unit)
-                delay(500.milliseconds)
+                // Every notification can rebuild and sort the entire library.
+                // Conflate intermediate updates while indexing; completion
+                // still publishes immediately through the job callback.
+                delay(2.seconds)
             }
             .launchIn(scope)
 
@@ -457,19 +459,25 @@ class MangaDownloadCache(
             legacyLibraryScanJob?.cancel()
             // Display the last verified counters without touching SAF. Do not use these
             // provisional records to open files or to claim chapters in the downloader.
-            val titleCounts = mutableMapOf<String, Int>()
-            for (entry in entries.values) {
-                for (title in legacyTitles(entry.manga)) {
-                    titleCounts[title] = (titleCounts[title] ?: 0) + 1
+            val saved = legacyIndexState?.records.orEmpty()
+            legacyPreviews = if (saved.isEmpty()) {
+                // A first-time scan has no verified counters to preview.
+                // Avoid normalizing every title on the library loading path.
+                emptyMap()
+            } else {
+                val titleCounts = mutableMapOf<String, Int>()
+                for (entry in entries.values) {
+                    for (title in legacyTitles(entry.manga)) {
+                        titleCounts[title] = (titleCounts[title] ?: 0) + 1
+                    }
                 }
-            }
-            legacyPreviews = buildMap {
-                val saved = legacyIndexState?.records.orEmpty()
-                for ((key, entry) in entries) {
-                    val record = saved[key] ?: continue
-                    val unique = legacyTitles(entry.manga).all { titleCounts[it] == 1 }
-                    if (record.canPreview(request.getValue(key), unique)) {
-                        put(key, CachedLegacyManga(entry.manga.title, entry.manga.ogTitle, record.restoreDownloads()))
+                buildMap {
+                    for ((key, entry) in entries) {
+                        val record = saved[key] ?: continue
+                        val unique = legacyTitles(entry.manga).all { titleCounts[it] == 1 }
+                        if (record.canPreview(request.getValue(key), unique)) {
+                            put(key, CachedLegacyManga(entry.manga.title, entry.manga.ogTitle, record.restoreDownloads()))
+                        }
                     }
                 }
             }
@@ -556,13 +564,26 @@ class MangaDownloadCache(
         val existing = synchronized(this) {
             legacyIndexState?.takeIf { it.rootUri == rootUri }?.records?.toMap().orEmpty()
         }
-        val sources = mutableMapOf<Long, MangaSource>()
-        val work = entries.values.mapNotNull { entry ->
-            currentCoroutineContext().ensureActive()
-            val manga = entry.manga
-            val source = sources.getOrPut(manga.source) { sourceManager.getOrStub(manga.source) }
-            val folders = provider.findLegacyMangaFolders(root, manga, source)
-            if (folders.isEmpty()) null else Triple(manga, source, folders)
+        // Group by source and resolve its directory index once. Sources with
+        // no legacy folders skip all per-title matching. Only actual folder
+        // candidates proceed to chapter/metadata verification.
+        val scanContext = currentCoroutineContext()
+        val work = buildList {
+            for ((sourceId, sourceEntries) in entries.values.groupBy { it.manga.source }) {
+                scanContext.ensureActive()
+                val source = sourceManager.getOrStub(sourceId)
+                val candidates = provider.findLegacyMangaFolders(
+                    root,
+                    sourceEntries.asSequence().map { it.manga }.asIterable(),
+                    source,
+                    scanContext::ensureActive,
+                )
+                for (entry in sourceEntries) {
+                    scanContext.ensureActive()
+                    val folders = candidates[entry.manga.id] ?: continue
+                    add(Triple(entry.manga, source, folders))
+                }
+            }
         }
         val owners = mutableMapOf<Uri, MutableSet<LegacyMangaKey>>()
         for ((manga, _, folders) in work) {
