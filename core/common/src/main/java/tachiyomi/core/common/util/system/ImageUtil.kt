@@ -27,6 +27,8 @@ import com.hippo.unifile.UniFile
 import logcat.LogPriority
 import okio.Buffer
 import okio.BufferedSource
+import okio.buffer
+import okio.source
 import java.io.InputStream
 import java.util.Locale
 import kotlin.math.abs
@@ -173,6 +175,7 @@ object ImageUtil {
      */
     fun splitAndMerge(imageSource: BufferedSource, upperSide: Side): BufferedSource {
         val imageBitmap = BitmapFactory.decodeStream(imageSource.inputStream())
+            ?: throw java.io.IOException("Unable to decode page for split")
         try {
             val height = imageBitmap.height
             val width = imageBitmap.width
@@ -276,22 +279,6 @@ object ImageUtil {
     // SY <--
 
     /**
-     * Check whether the image is considered a tall image.
-     *
-     * @return true if the height:width ratio is greater than 3.
-     */
-    private fun isTallImage(
-        imageSource: BufferedSource,
-    ): Boolean {
-        val options = extractImageOptions(imageSource)
-        return TallImageSplitCalculator.shouldSplit(
-            imageWidth = options.outWidth,
-            imageHeight = options.outHeight,
-            optimalImageHeight = optimalImageHeight,
-        )
-    }
-
-    /**
      * Splits tall images to improve performance of reader
      */
     @Suppress("ReturnCount")
@@ -300,48 +287,49 @@ object ImageUtil {
         imageFile: UniFile,
         filenamePrefix: String,
     ): Boolean {
-        val imageSource = imageFile.openInputStream().use { Buffer().readFrom(it) }
-        if (isAnimatedAndSupported(imageSource) ||
-            !isTallImage(
-                imageSource,
-            )
-        ) {
-            return true
-        }
-
-        val bitmapRegionDecoder = getBitmapRegionDecoder(imageSource.peek().inputStream())
-        if (bitmapRegionDecoder == null) {
-            logcat { "Failed to create new instance of BitmapRegionDecoder" }
-            return false
-        }
-
-        val options = extractImageOptions(imageSource).apply {
-            inJustDecodeBounds = false
+        // Read image bounds from disk instead of retaining the entire compressed
+        // webtoon page in a heap buffer. Only tall images need further processing.
+        val options = imageFile.openInputStream().source().buffer().use { source ->
+            val bounds = extractImageOptions(source)
+            if (!TallImageSplitCalculator.shouldSplit(bounds.outWidth, bounds.outHeight, optimalImageHeight) ||
+                isAnimatedAndSupported(source)
+            ) {
+                return true
+            }
+            bounds.apply { inJustDecodeBounds = false }
         }
         val splitDataList = options.splitData
 
         return try {
-            splitDataList.forEach { splitData ->
-                val splitImageName = splitImageName(filenamePrefix, splitData.index)
-                // Remove pre-existing split if exists (this split shouldn't exist under normal circumstances)
-                tmpDir.findFile(splitImageName)?.delete()
+            imageFile.openInputStream().use { stream ->
+                val bitmapRegionDecoder = getBitmapRegionDecoder(stream)
+                    ?: throw java.io.IOException("Unable to create region decoder")
+                try {
+                    splitDataList.forEach { splitData ->
+                        val splitImageName = splitImageName(filenamePrefix, splitData.index)
+                        // Remove pre-existing split if exists (this split shouldn't exist under normal circumstances)
+                        tmpDir.findFile(splitImageName)?.delete()
 
-                val splitFile = tmpDir.createFile(splitImageName)!!
+                        val splitFile = tmpDir.createFile(splitImageName)!!
 
-                val region = Rect(0, splitData.topOffset, splitData.splitWidth, splitData.bottomOffset)
+                        val region = Rect(0, splitData.topOffset, splitData.splitWidth, splitData.bottomOffset)
 
-                splitFile.openOutputStream().use { outputStream ->
-                    val splitBitmap = bitmapRegionDecoder.decodeRegion(region, options)
-                        ?: throw java.io.IOException("Unable to decode image region")
-                    try {
-                        check(splitBitmap.compress(Bitmap.CompressFormat.JPEG, 100, outputStream))
-                    } finally {
-                        splitBitmap.recycle()
+                        splitFile.openOutputStream().use { outputStream ->
+                            val splitBitmap = bitmapRegionDecoder.decodeRegion(region, options)
+                                ?: throw java.io.IOException("Unable to decode image region")
+                            try {
+                                check(splitBitmap.compress(Bitmap.CompressFormat.JPEG, 100, outputStream))
+                            } finally {
+                                splitBitmap.recycle()
+                            }
+                        }
+                        logcat {
+                            "Success: Split #${splitData.index + 1} with topOffset=${splitData.topOffset} " +
+                                "height=${splitData.splitHeight} bottomOffset=${splitData.bottomOffset}"
+                        }
                     }
-                }
-                logcat {
-                    "Success: Split #${splitData.index + 1} with topOffset=${splitData.topOffset} " +
-                        "height=${splitData.splitHeight} bottomOffset=${splitData.bottomOffset}"
+                } finally {
+                    bitmapRegionDecoder.recycle()
                 }
             }
             imageFile.delete()
@@ -353,8 +341,6 @@ object ImageUtil {
                 .forEach { tmpDir.findFile(it)?.delete() }
             logcat(LogPriority.ERROR, e)
             false
-        } finally {
-            bitmapRegionDecoder.recycle()
         }
     }
 
