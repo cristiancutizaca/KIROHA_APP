@@ -15,6 +15,7 @@ import okhttp3.Response
 import rx.Observable
 import rx.Producer
 import rx.Subscription
+import rx.schedulers.Schedulers
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resumeWithException
@@ -23,7 +24,7 @@ val jsonMime = "application/json; charset=utf-8".toMediaType()
 
 @Deprecated("Use suspend APIs instead")
 fun Call.asObservable(): Observable<Response> {
-    return Observable.unsafeCreate { subscriber ->
+    return Observable.unsafeCreate<Response> { subscriber ->
         // Since Call is a one-shot type, clone it for each new subscriber.
         val call = clone()
 
@@ -34,8 +35,12 @@ fun Call.asObservable(): Observable<Response> {
 
                 try {
                     val response = call.execute()
+                    if (subscriber.isUnsubscribed) {
+                        response.close()
+                        return
+                    }
+                    subscriber.onNext(response)
                     if (!subscriber.isUnsubscribed) {
-                        subscriber.onNext(response)
                         subscriber.onCompleted()
                     }
                 } catch (e: Exception) {
@@ -56,7 +61,10 @@ fun Call.asObservable(): Observable<Response> {
 
         subscriber.add(requestArbiter)
         subscriber.setProducer(requestArbiter)
-    }
+        // Extensions can flatMap into another HTTP observable from onNext. Running each
+        // subscription on an IO worker breaks synchronous nesting of execute()/onNext().
+        // Keep blocking calls off OkHttp's async dispatcher for legacy blocking consumers.
+    }.subscribeOn(Schedulers.io())
 }
 
 @Deprecated("Use suspend APIs instead")
