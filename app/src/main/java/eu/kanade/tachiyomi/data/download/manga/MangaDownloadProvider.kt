@@ -137,8 +137,40 @@ class MangaDownloadProvider(
         val folderIndex = legacyFolderIndex
         val index = folderIndex.bySource[source.id]?.takeIf { it.rootUri == rootUri }
             ?: indexLegacyMangaFolders(root, source, folderIndex).also { folderIndex.bySource[source.id] = it }
+        // Most library entries have no legacy files. Do not normalize titles
+        // or allocate lookup lists when this source has no legacy directories.
+        if (index.galleries.isEmpty()) return emptyList()
         val titles = legacyTitleNames(manga.title) + legacyTitleNames(manga.ogTitle)
         return titles.flatMap { index.galleries[it].orEmpty() }.distinctBy { it.uri }
+    }
+
+    /**
+     * Return the legacy folder candidates for one source in a single batch.
+     * The index is immutable after publication. Only its construction needs
+     * the provider monitor; title matching must not hold it for thousands of rows.
+     */
+    internal fun findLegacyMangaFolders(
+        root: UniFile,
+        mangas: Iterable<Manga>,
+        source: MangaSource,
+        checkCancellation: () -> Unit,
+    ): Map<Long, List<UniFile>> {
+        val rootUri = root.uri.toString()
+        val index = synchronized(this) {
+            val folderIndex = legacyFolderIndex
+            folderIndex.bySource[source.id]?.takeIf { it.rootUri == rootUri }
+                ?: indexLegacyMangaFolders(root, source, folderIndex).also { folderIndex.bySource[source.id] = it }
+        }
+        if (index.galleries.isEmpty()) return emptyMap()
+
+        return buildMap {
+            for (manga in mangas) {
+                checkCancellation()
+                val titles = legacyTitleNames(manga.title) + legacyTitleNames(manga.ogTitle)
+                val folders = titles.flatMap { index.galleries[it].orEmpty() }.distinctBy { it.uri }
+                if (folders.isNotEmpty()) put(manga.id, folders)
+            }
+        }
     }
 
     private fun indexLegacyMangaFolders(
