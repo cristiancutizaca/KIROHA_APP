@@ -86,10 +86,10 @@ class SqliteSyncJournalTest {
     }
 
     @Test
-    fun importsLegacyJournalLargerThanTenMiBAndPreservesMalformedRows() {
+    fun importsLegacyJournalLargerThanTwentyTwoMiBAndPreservesMalformedRows() {
         val name = "journal_large_" + UUID.randomUUID()
         val store = AndroidKeyValueStore(context, name)
-        val total = 12_000
+        val total = 25_000
         val payload = "x".repeat(800)
         val legacy = buildString {
             for (index in 1..total) {
@@ -98,7 +98,7 @@ class SqliteSyncJournalTest {
             }
             append("invalid-legacy-record")
         }
-        assertTrue(legacy.length > 10 * 1024 * 1024)
+        assertTrue(legacy.length > 22 * 1024 * 1024)
         store.write("kiroha.sync.journal.v1", legacy)
         SqliteSyncJournal(context, name, store).use { db ->
             db.ensureMigrated()
@@ -140,5 +140,39 @@ class SqliteSyncJournalTest {
         }
         assertEquals(2000, ids.size)
         assertFalse(journal.pending().isNotEmpty())
+    }
+
+    @Test
+    fun repeatedReadingProgressStaysBoundedAfterMigration() {
+        val store = store()
+        val old = event("legacy-progress", 1, SyncEntity.PROGRESS, item = "chapter-0")
+        val download = event("legacy-download", 2)
+        store.write("kiroha.sync.journal.v1", listOf(old, download).joinToString("\n", transform = SyncJournalCodec::encode))
+        val journal = LocalSyncJournal(store)
+        journal.migrateLegacy()
+
+        val chapters = 32
+        val updates = 4096
+        for (index in 0 until updates) {
+            val revision = index.toLong() + 3
+            journal.append(event("read-$index", revision, SyncEntity.PROGRESS, item = "chapter-${index % chapters}"))
+        }
+
+        val expected = (updates - chapters until updates).map { index ->
+            event("read-$index", index.toLong() + 3, SyncEntity.PROGRESS, item = "chapter-${index % chapters}")
+        }
+        val reopened = LocalSyncJournal(store)
+        assertEquals(listOf(download) + expected, reopened.pending(128, "device-a"))
+        assertNull(store.read("kiroha.sync.journal.v1"))
+        reopened.acknowledge(setOf(old.eventId, "read-0"))
+        assertEquals(listOf(download) + expected, reopened.pending(128, "device-a"))
+    }
+
+    @Test
+    fun malformedRowsWithExcessSeparatorsAreRejected() {
+        val valid = event("valid", 1)
+        assertEquals(valid, SyncJournalCodec.decode(SyncJournalCodec.encode(valid)))
+        assertNull(SyncJournalCodec.decode(SyncJournalCodec.encode(valid) + "\t"))
+        assertNull(SyncJournalCodec.decode("\t".repeat(100_000)))
     }
 }
