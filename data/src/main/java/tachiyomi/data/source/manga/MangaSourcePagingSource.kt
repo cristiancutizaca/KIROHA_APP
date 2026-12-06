@@ -1,10 +1,12 @@
 package tachiyomi.data.source.manga
 
+import android.util.Log
 import androidx.paging.PagingState
 import eu.kanade.tachiyomi.source.CatalogueSource
 import eu.kanade.tachiyomi.source.model.FilterList
 import eu.kanade.tachiyomi.source.model.MangasPage
 import eu.kanade.tachiyomi.source.model.SManga
+import kiroha.core.PageDeduplicator
 import kotlinx.coroutines.CancellationException
 import tachiyomi.core.common.util.lang.withIOContext
 import tachiyomi.domain.source.manga.repository.SourcePagingSourceType
@@ -45,23 +47,34 @@ abstract class SourcePagingSource(
     protected val source: CatalogueSource,
 ) : SourcePagingSourceType() {
 
-    private val seenManga = hashSetOf<String>()
+    // Scope URL deduplication to numbered pages so a retried load cannot
+    // discard its own results as duplicates of a previous attempt.
+    private val pageDeduplicator = PageDeduplicator<SManga>(canonicalKey = { it.url })
 
     abstract suspend fun requestNextPage(currentPage: Int): MangasPage
 
     override suspend fun load(params: LoadParams<Long>): LoadResult<Long, SManga> {
-        var page = params.key ?: 1L
+        val firstPage = params.key ?: 1L
+        var page = firstPage
         var pagesWithoutProgress = 0
 
         try {
             while (true) {
+                val start = System.nanoTime()
                 val response = withIOContext { requestNextPage(page.toInt()) }
-                // Preserve source order and its continuation flag. Some extensions
-                // return empty or overlapping intermediate pages before new titles.
-                val manga = response.mangas.filter { seenManga.add(it.url) }
+                // Preserve source ordering and continuation; reprocessing a page
+                // must not skip unique entries previously seen on that same page.
+                val filtered = pageDeduplicator.acceptPage(page, response.mangas, response.hasNextPage)
+                val manga = filtered.items
+                Log.d(
+                    "KirohaPaging",
+                    "type=manga source=${source.id} page=$page received=${response.mangas.size} " +
+                        "unique=${manga.size} duplicates=${filtered.duplicatesRemoved} " +
+                        "next=${response.hasNextPage} elapsedMs=${(System.nanoTime() - start) / 1_000_000}",
+                )
 
                 if (manga.isNotEmpty() || !response.hasNextPage) {
-                    if (seenManga.isEmpty() && !response.hasNextPage) {
+                    if (firstPage == 1L && manga.isEmpty() && !response.hasNextPage) {
                         throw MangaSourceNoResultsException()
                     }
                     return LoadResult.Page(
@@ -87,6 +100,7 @@ abstract class SourcePagingSource(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            Log.e("KirohaPaging", "type=manga source=${source.id} page=$page load failed", e)
             return LoadResult.Error(e)
         }
     }
