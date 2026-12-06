@@ -116,36 +116,51 @@ object ImageUtil {
      * Extract the 'side' part from [BufferedSource] and return it as [BufferedSource].
      */
     fun splitInHalf(imageSource: BufferedSource, side: Side, sidePadding: Int): BufferedSource {
-        val imageBytes = imageSource.peek().readByteArray()
+        // Avoid a full additional encoded-page byte array.
+        val imageBitmap = imageSource.peek().inputStream().use { BitmapFactory.decodeStream(it) }
+            ?: return imageSource
+        try {
+            val height = imageBitmap.height
+            val width = imageBitmap.width
 
-        val imageBitmap = BitmapFactory.decodeByteArray(imageBytes, 0, imageBytes.size)
-        val height = imageBitmap.height
-        val width = imageBitmap.width
+            val singlePage = Rect(0, 0, width / 2 + sidePadding, height)
 
-        val singlePage = Rect(0, 0, width / 2 + sidePadding, height)
+            val half = createBitmap(width / 2 + sidePadding, height)
+            try {
+                val part = when (side) {
+                    Side.RIGHT -> Rect(width - width / 2, 0, width, height)
+                    Side.LEFT -> Rect(0, 0, width / 2, height)
+                }
+                half.applyCanvas {
+                    drawBitmap(imageBitmap, part, singlePage, null)
+                }
+                val output = Buffer()
+                half.compress(Bitmap.CompressFormat.JPEG, 100, output.outputStream())
 
-        val half = createBitmap(width / 2 + sidePadding, height)
-        val part = when (side) {
-            Side.RIGHT -> Rect(width - width / 2, 0, width, height)
-            Side.LEFT -> Rect(0, 0, width / 2, height)
+                return output
+            } finally {
+                half.recycle()
+            }
+        } finally {
+            imageBitmap.recycle()
         }
-        half.applyCanvas {
-            drawBitmap(imageBitmap, part, singlePage, null)
-        }
-        val output = Buffer()
-        half.compress(Bitmap.CompressFormat.JPEG, 100, output.outputStream())
-
-        return output
     }
 
     fun rotateImage(imageSource: BufferedSource, degrees: Float): BufferedSource {
         val imageBitmap = BitmapFactory.decodeStream(imageSource.inputStream())
-        val rotated = rotateBitMap(imageBitmap, degrees)
-
-        val output = Buffer()
-        rotated.compress(Bitmap.CompressFormat.JPEG, 100, output.outputStream())
-
-        return output
+            ?: throw java.io.IOException("Unable to decode page for rotation")
+        try {
+            val rotated = rotateBitMap(imageBitmap, degrees)
+            try {
+                val output = Buffer()
+                rotated.compress(Bitmap.CompressFormat.JPEG, 100, output.outputStream())
+                return output
+            } finally {
+                if (rotated !== imageBitmap) rotated.recycle()
+            }
+        } finally {
+            imageBitmap.recycle()
+        }
     }
 
     private fun rotateBitMap(bitmap: Bitmap, degrees: Float): Bitmap {
@@ -158,30 +173,38 @@ object ImageUtil {
      */
     fun splitAndMerge(imageSource: BufferedSource, upperSide: Side): BufferedSource {
         val imageBitmap = BitmapFactory.decodeStream(imageSource.inputStream())
-        val height = imageBitmap.height
-        val width = imageBitmap.width
+        try {
+            val height = imageBitmap.height
+            val width = imageBitmap.width
 
-        val result = createBitmap(width / 2, height * 2)
-        result.applyCanvas {
-            // right -> upper
-            val rightPart = when (upperSide) {
-                Side.RIGHT -> Rect(width - width / 2, 0, width, height)
-                Side.LEFT -> Rect(0, 0, width / 2, height)
+            val result = createBitmap(width / 2, height * 2)
+            try {
+                result.applyCanvas {
+                    // right -> upper
+                    val rightPart = when (upperSide) {
+                        Side.RIGHT -> Rect(width - width / 2, 0, width, height)
+                        Side.LEFT -> Rect(0, 0, width / 2, height)
+                    }
+                    val upperPart = Rect(0, 0, width / 2, height)
+                    drawBitmap(imageBitmap, rightPart, upperPart, null)
+                    // left -> bottom
+                    val leftPart = when (upperSide) {
+                        Side.LEFT -> Rect(width - width / 2, 0, width, height)
+                        Side.RIGHT -> Rect(0, 0, width / 2, height)
+                    }
+                    val bottomPart = Rect(0, height, width / 2, height * 2)
+                    drawBitmap(imageBitmap, leftPart, bottomPart, null)
+                }
+
+                val output = Buffer()
+                result.compress(Bitmap.CompressFormat.JPEG, 100, output.outputStream())
+                return output
+            } finally {
+                result.recycle()
             }
-            val upperPart = Rect(0, 0, width / 2, height)
-            drawBitmap(imageBitmap, rightPart, upperPart, null)
-            // left -> bottom
-            val leftPart = when (upperSide) {
-                Side.LEFT -> Rect(width - width / 2, 0, width, height)
-                Side.RIGHT -> Rect(0, 0, width / 2, height)
-            }
-            val bottomPart = Rect(0, height, width / 2, height * 2)
-            drawBitmap(imageBitmap, leftPart, bottomPart, null)
+        } finally {
+            imageBitmap.recycle()
         }
-
-        val output = Buffer()
-        result.compress(Bitmap.CompressFormat.JPEG, 100, output.outputStream())
-        return output
     }
 
     enum class Side {
@@ -211,36 +234,44 @@ object ImageUtil {
         }
     }
 
-    @Suppress("MagicNumber")
+    @Suppress("MagicNumber", "UNUSED_PARAMETER")
     fun addHorizontalCenterMargin(
         imageSource: BufferedSource,
         viewHeight: Int,
         backgroundContext: Context,
     ): BufferedSource {
         val imageBitmap = decodeBitmap(imageSource.peek().inputStream()) ?: return imageSource
-        val height = imageBitmap.height
-        val width = imageBitmap.width
+        try {
+            val height = imageBitmap.height
+            val width = imageBitmap.width
 
-        val centerPadding = 96 / (max(1, viewHeight) / height).coerceAtLeast(1)
+            val centerPadding = 96 / (max(1, viewHeight) / height).coerceAtLeast(1)
 
-        val leftSourcePart = Rect(0, 0, width / 2, height)
-        val rightSourcePart = Rect(width / 2, 0, width, height)
-        val leftTargetPart = Rect(0, 0, width / 2, height)
-        val rightTargetPart = Rect(width / 2 + centerPadding, 0, width + centerPadding, height)
+            val leftSourcePart = Rect(0, 0, width / 2, height)
+            val rightSourcePart = Rect(width / 2, 0, width, height)
+            val leftTargetPart = Rect(0, 0, width / 2, height)
+            val rightTargetPart = Rect(width / 2 + centerPadding, 0, width + centerPadding, height)
 
-        val bgColor = chooseBackground(backgroundContext, imageSource.peek().inputStream())
-        bgColor.setBounds(width / 2, 0, width / 2 + centerPadding, height)
-        val result = createBitmap(width + centerPadding, height)
+            val bgColor = chooseBackgroundFromBitmap(imageBitmap)
+            bgColor.setBounds(width / 2, 0, width / 2 + centerPadding, height)
+            val result = createBitmap(width + centerPadding, height)
+            try {
 
-        result.applyCanvas {
-            drawBitmap(imageBitmap, leftSourcePart, leftTargetPart, null)
-            drawBitmap(imageBitmap, rightSourcePart, rightTargetPart, null)
-            bgColor.draw(this)
+                result.applyCanvas {
+                    drawBitmap(imageBitmap, leftSourcePart, leftTargetPart, null)
+                    drawBitmap(imageBitmap, rightSourcePart, rightTargetPart, null)
+                    bgColor.draw(this)
+                }
+
+                val output = Buffer()
+                result.compress(Bitmap.CompressFormat.JPEG, 100, output.outputStream())
+                return output
+            } finally {
+                result.recycle()
+            }
+        } finally {
+            imageBitmap.recycle()
         }
-
-        val output = Buffer()
-        result.compress(Bitmap.CompressFormat.JPEG, 100, output.outputStream())
-        return output
     }
     // SY <--
 
@@ -301,8 +332,12 @@ object ImageUtil {
 
                 splitFile.openOutputStream().use { outputStream ->
                     val splitBitmap = bitmapRegionDecoder.decodeRegion(region, options)
-                    splitBitmap.compress(Bitmap.CompressFormat.JPEG, 100, outputStream)
-                    splitBitmap.recycle()
+                        ?: throw java.io.IOException("Unable to decode image region")
+                    try {
+                        check(splitBitmap.compress(Bitmap.CompressFormat.JPEG, 100, outputStream))
+                    } finally {
+                        splitBitmap.recycle()
+                    }
                 }
                 logcat {
                     "Success: Split #${splitData.index + 1} with topOffset=${splitData.topOffset} " +
@@ -392,8 +427,16 @@ object ImageUtil {
             }
         }
 
+        if (image == null) return ColorDrawable(Color.WHITE)
+        return try {
+            chooseBackgroundFromBitmap(image)
+        } finally {
+            image.recycle()
+        }
+    }
+
+    private fun chooseBackgroundFromBitmap(image: Bitmap): Drawable {
         val whiteColor = Color.WHITE
-        if (image == null) return ColorDrawable(whiteColor)
         if (image.width < 50 || image.height < 50) {
             return ColorDrawable(whiteColor)
         }
@@ -656,31 +699,35 @@ object ImageUtil {
         val maxHeight = max(height, height2)
 
         val result = Bitmap.createBitmap(width + width2 + centerMargin, max(height, height2), Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(result)
-        canvas.drawColor(background)
-        val upperPart = Rect(
-            if (isLTR) 0 else width2 + centerMargin,
-            (maxHeight - height) / 2,
-            (if (isLTR) 0 else width2 + centerMargin) + width,
-            height + (maxHeight - height) / 2,
-        )
+        try {
+            val canvas = Canvas(result)
+            canvas.drawColor(background)
+            val upperPart = Rect(
+                if (isLTR) 0 else width2 + centerMargin,
+                (maxHeight - height) / 2,
+                (if (isLTR) 0 else width2 + centerMargin) + width,
+                height + (maxHeight - height) / 2,
+            )
 
-        canvas.drawBitmap(imageBitmap, imageBitmap.rect, upperPart, null)
-        progressCallback?.invoke(98)
-        val bottomPart = Rect(
-            if (!isLTR) 0 else width + centerMargin,
-            (maxHeight - height2) / 2,
-            (if (!isLTR) 0 else width + centerMargin) + width2,
-            height2 + (maxHeight - height2) / 2,
-        )
+            canvas.drawBitmap(imageBitmap, imageBitmap.rect, upperPart, null)
+            progressCallback?.invoke(98)
+            val bottomPart = Rect(
+                if (!isLTR) 0 else width + centerMargin,
+                (maxHeight - height2) / 2,
+                (if (!isLTR) 0 else width + centerMargin) + width2,
+                height2 + (maxHeight - height2) / 2,
+            )
 
-        canvas.drawBitmap(imageBitmap2, imageBitmap2.rect, bottomPart, null)
-        progressCallback?.invoke(99)
+            canvas.drawBitmap(imageBitmap2, imageBitmap2.rect, bottomPart, null)
+            progressCallback?.invoke(99)
 
-        val output = Buffer()
-        result.compress(Bitmap.CompressFormat.JPEG, 100, output.outputStream())
-        progressCallback?.invoke(100)
-        return output
+            val output = Buffer()
+            result.compress(Bitmap.CompressFormat.JPEG, 100, output.outputStream())
+            progressCallback?.invoke(100)
+            return output
+        } finally {
+            result.recycle()
+        }
     }
 
     private val Bitmap.rect: Rect
