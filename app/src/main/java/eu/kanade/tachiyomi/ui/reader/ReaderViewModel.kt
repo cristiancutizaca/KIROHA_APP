@@ -1110,22 +1110,30 @@ class ReaderViewModel(
         ImageUtil.findImageType(stream1) ?: error("Not an image")
         val stream2 = page2.stream!!
         ImageUtil.findImageType(stream2) ?: error("Not an image")
-        val imageBitmap1 = ImageUtil.decodeBitmap(stream1()) ?: error("Unable to decode image")
-        val imageBitmap2 = ImageUtil.decodeBitmap(stream2()) ?: error("Unable to decode image")
-        val chapter = page1.chapter.chapter
-        val filenameSuffix = " - ${page1.number}-${page2.number}.jpg"
-        val filename = DiskUtil.buildValidFilename(
-            "${manga.title} - ${chapter.name}",
-            MAX_FILE_NAME_BYTES - filenameSuffix.byteSize(),
-        ) + filenameSuffix
+        val imageBitmap1 = stream1().use { ImageUtil.decodeBitmap(it) } ?: error("Unable to decode image")
+        try {
+            val imageBitmap2 = stream2().use { ImageUtil.decodeBitmap(it) } ?: error("Unable to decode image")
+            try {
+                val chapter = page1.chapter.chapter
+                val filenameSuffix = " - ${page1.number}-${page2.number}.jpg"
+                val filename = DiskUtil.buildValidFilename(
+                    "${manga.title} - ${chapter.name}",
+                    MAX_FILE_NAME_BYTES - filenameSuffix.byteSize(),
+                ) + filenameSuffix
 
-        return imageSaver.save(
-            image = Image.Page(
-                inputStream = { ImageUtil.mergeBitmaps(imageBitmap1, imageBitmap2, isLTR, 0, bg).inputStream() },
-                name = filename,
-                location = location,
-            ),
-        )
+                return imageSaver.save(
+                    image = Image.Page(
+                        inputStream = { ImageUtil.mergeBitmaps(imageBitmap1, imageBitmap2, isLTR, 0, bg).inputStream() },
+                        name = filename,
+                        location = location,
+                    ),
+                )
+            } finally {
+                imageBitmap2.recycle()
+            }
+        } finally {
+            imageBitmap1.recycle()
+        }
     }
 
     /**
