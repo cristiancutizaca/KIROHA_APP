@@ -124,7 +124,7 @@ class MangaCoverFetcher(
         } else {
             null
         }
-        if (libraryCoverCacheFile?.exists() == true && options.diskCachePolicy.readEnabled) {
+        if (libraryCoverCacheFile?.isFile == true && libraryCoverCacheFile.length() > 0L && options.diskCachePolicy.readEnabled) {
             return fileLoader(libraryCoverCacheFile)
         }
 
@@ -135,6 +135,7 @@ class MangaCoverFetcher(
                 val snapshotCoverCache = moveSnapshotToCoverCache(snapshot, libraryCoverCacheFile)
                 if (snapshotCoverCache != null) {
                     // Read from cover cache after added to library
+                    snapshot.close()
                     return fileLoader(snapshotCoverCache)
                 }
 
@@ -153,12 +154,14 @@ class MangaCoverFetcher(
                 // Read from cover cache after library manga cover updated
                 val responseCoverCache = writeResponseToCoverCache(response, libraryCoverCacheFile)
                 if (responseCoverCache != null) {
+                    response.close()
                     return fileLoader(responseCoverCache)
                 }
 
                 // Read from disk cache
                 snapshot = writeToDiskCache(response)
                 if (snapshot != null) {
+                    response.close()
                     return SourceFetchResult(
                         source = snapshot.toImageSource(),
                         mimeType = "image/*",
@@ -226,7 +229,7 @@ class MangaCoverFetcher(
                 }
                 remove(diskCacheKey)
             }
-            cacheFile.takeIf { it.exists() }
+            cacheFile.takeIf { it.isFile && it.length() > 0L }
         } catch (e: Exception) {
             logcat(LogPriority.ERROR, e) { "Failed to write snapshot data to cover cache ${cacheFile.name}" }
             null
@@ -239,7 +242,7 @@ class MangaCoverFetcher(
             response.peekBody(Long.MAX_VALUE).source().use { input ->
                 writeSourceToCoverCache(input, cacheFile)
             }
-            cacheFile.takeIf { it.exists() }
+            cacheFile.takeIf { it.isFile && it.length() > 0L }
         } catch (e: Exception) {
             logcat(LogPriority.ERROR, e) { "Failed to write response data to cover cache ${cacheFile.name}" }
             null
@@ -247,15 +250,18 @@ class MangaCoverFetcher(
     }
 
     private fun writeSourceToCoverCache(input: Source, cacheFile: File) {
-        cacheFile.parentFile?.mkdirs()
-        cacheFile.delete()
+        val parent = checkNotNull(cacheFile.parentFile)
+        parent.mkdirs()
+        // A concurrent image request must see either the old complete cover or
+        // the new complete cover, never an empty/partially written cache file.
+        val temporary = File.createTempFile("cover-", ".tmp", parent)
         try {
-            cacheFile.sink().buffer().use { output ->
-                output.writeAll(input)
+            temporary.sink().buffer().use { output ->
+                check(output.writeAll(input) > 0L) { "Empty cover response" }
             }
-        } catch (e: Exception) {
-            cacheFile.delete()
-            throw e
+            check(temporary.renameTo(cacheFile)) { "Could not commit cover cache" }
+        } finally {
+            temporary.delete()
         }
     }
 
