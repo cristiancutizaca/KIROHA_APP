@@ -14,6 +14,7 @@ import androidx.compose.ui.unit.dp
 import androidx.paging.LoadState
 import androidx.paging.compose.LazyPagingItems
 import eu.kanade.presentation.browse.BrowseSourceLoadingItem
+import eu.kanade.presentation.browse.BrowseSourceRetryItem
 import eu.kanade.presentation.browse.InLibraryBadge
 import eu.kanade.presentation.library.components.CommonEntryItemDefaults
 import eu.kanade.presentation.library.components.EntryComfortableGridItem
@@ -70,6 +71,10 @@ fun BrowseMangaSourceComfortableGrid(
         if (mangaList.loadState.refresh is LoadState.Loading || mangaList.loadState.append is LoadState.Loading) {
             item(span = { GridItemSpan(maxLineSpan) }) {
                 BrowseSourceLoadingItem()
+            }
+        } else if (mangaList.loadState.append is LoadState.Error) {
+            item(span = { GridItemSpan(maxLineSpan) }) {
+                BrowseSourceRetryItem(onRetry = mangaList::retry)
             }
         }
     }
