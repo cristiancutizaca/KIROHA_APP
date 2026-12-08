@@ -331,7 +331,10 @@ class MangaViewModel(
      */
     internal suspend fun fetchRelatedMangasFromSource(onDemand: Boolean = false, onFinish: (() -> Unit)? = null) {
         val expandRelatedMangas = uiPreferences.expandRelatedAnimes.get()
-        if (!onDemand && !expandRelatedMangas) return
+        // Opening a result must not start unrelated page-1 searches on the same
+        // extension instance: cursor-based sources can lose their active listing.
+        // Keep related titles available through the explicit related-title screen.
+        if (!onDemand && (isFromSource || !expandRelatedMangas)) return
 
         // start fetching related mangas
         setRelatedMangasFetchedStatus(false)
