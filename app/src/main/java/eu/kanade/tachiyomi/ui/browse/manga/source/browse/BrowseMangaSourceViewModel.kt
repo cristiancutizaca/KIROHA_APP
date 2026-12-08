@@ -150,7 +150,8 @@ class BrowseMangaSourceViewModel(
             val listingScope = CoroutineScope(
                 viewModelScope.coroutineContext + SupervisorJob(viewModelScope.coroutineContext[Job]),
             )
-            Pager(PagingConfig(pageSize = 25, prefetchDistance = 12, initialLoadSize = 25)) {
+            // Match Mihon's paging configuration; let the extension determine page size.
+            Pager(PagingConfig(pageSize = 25)) {
                 getRemoteManga.subscribe(sourceId, listing.query ?: "", listing.filters)
             }.flow.map { pagingData ->
                 pagingData.map {
@@ -162,7 +163,9 @@ class BrowseMangaSourceViewModel(
                                 .stateIn(listingScope, SharingStarted.WhileSubscribed(5_000), localManga)
                         }
                 }
-                    .filter { !hideInLibraryItems || !it.value.favorite }
+                    // A deliberate search must show matching library titles as well.
+                    // Keep the hide-favorites preference for catalogue browsing only.
+                    .filter { listing is Listing.Search || !hideInLibraryItems || !it.value.favorite }
             }.onCompletion { listingScope.cancel() }
         }
         // Cache only the active listing generation; previously each new listing
