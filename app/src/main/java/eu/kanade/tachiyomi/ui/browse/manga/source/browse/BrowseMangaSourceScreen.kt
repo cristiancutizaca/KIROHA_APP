@@ -275,6 +275,7 @@ data class BrowseMangaSourceScreen(
                                 // Request pages through Paging, never start a second search.
                                 repeat(40) {
                                     val count = mangaList.itemCount
+                                    if (count == 0) return@withTimeoutOrNull
                                     if (target < count) return@withTimeoutOrNull
                                     if (mangaList.loadState.append.endOfPaginationReached || mangaList.loadState.append is LoadState.Error) return@withTimeoutOrNull
                                     mangaList[count - 1]
@@ -283,8 +284,10 @@ data class BrowseMangaSourceScreen(
                                 }
                             }
                             if (mangaList.itemCount > 0) {
-                                scroll.grid.scrollToItem(saved.gridIndex.coerceAtMost(mangaList.itemCount - 1), saved.gridOffset)
-                                scroll.list.scrollToItem(saved.listIndex.coerceAtMost(mangaList.itemCount - 1), saved.listOffset)
+                                // Only one layout is mounted; requesting the position does
+                                // not suspend while the inactive list/grid awaits a layout.
+                                scroll.grid.requestScrollToItem(saved.gridIndex.coerceAtMost(mangaList.itemCount - 1), saved.gridOffset)
+                                scroll.list.requestScrollToItem(saved.listIndex.coerceAtMost(mangaList.itemCount - 1), saved.listOffset)
                             }
                         }
                     }

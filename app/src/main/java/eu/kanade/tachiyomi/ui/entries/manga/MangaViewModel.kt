@@ -224,6 +224,9 @@ class MangaViewModel(
         }
     }
 
+    private val relatedMangasMutex = Mutex()
+    private var fullRelatedSearchFinished = false
+
     init {
         viewModelScope.launchIO {
             combine(
@@ -330,9 +333,6 @@ class MangaViewModel(
     private fun setRelatedMangasFetchedStatus(state: Boolean) {
         updateSuccessState { it.copy(isRelatedMangasFetched = state) }
     }
-
-    private val relatedMangasMutex = Mutex()
-    private var fullRelatedSearchFinished = false
 
     /**
      * Requests related manga without resetting an active extension search.
