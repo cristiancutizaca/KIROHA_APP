@@ -25,10 +25,46 @@ object BrowseSourceSessionStore {
         return prefs.getString("$key.query", null)
     }
 
+    data class Position(val gridIndex: Int, val gridOffset: Int, val listIndex: Int, val listOffset: Int)
+
+    fun restorePosition(context: Context, media: String, sourceId: Long, query: String?): Position? {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val key = "$media.$sourceId"
+        if (restore(context, media, sourceId, null) != query || prefs.getString("$key.scrollQuery", null) != query.orEmpty()) return null
+        return Position(
+            prefs.getInt("$key.gridIndex", 0).coerceAtLeast(0),
+            prefs.getInt("$key.gridOffset", 0).coerceAtLeast(0),
+            prefs.getInt("$key.listIndex", 0).coerceAtLeast(0),
+            prefs.getInt("$key.listOffset", 0).coerceAtLeast(0),
+        )
+    }
+
+    fun rememberPosition(context: Context, media: String, sourceId: Long, query: String?, position: Position) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val key = "$media.$sourceId"
+        if (query.isNullOrBlank() || query.length > MAX_QUERY_LENGTH) return
+        prefs.edit()
+            .putString("$key.query", query)
+            .putLong("$key.time", System.currentTimeMillis())
+            .putString("$key.scrollQuery", query)
+            .putInt("$key.gridIndex", position.gridIndex)
+            .putInt("$key.gridOffset", position.gridOffset)
+            .putInt("$key.listIndex", position.listIndex)
+            .putInt("$key.listOffset", position.listOffset)
+            .apply()
+    }
+
     fun remember(context: Context, media: String, sourceId: Long, query: String?) {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val key = "$media.$sourceId"
         prefs.edit().apply {
+            if (prefs.getString("$key.scrollQuery", null) != query.orEmpty()) {
+                remove("$key.scrollQuery")
+                remove("$key.gridIndex")
+                remove("$key.gridOffset")
+                remove("$key.listIndex")
+                remove("$key.listOffset")
+            }
             if (query.isNullOrBlank() || query.length > MAX_QUERY_LENGTH) {
                 remove("$key.time")
                 remove("$key.query")

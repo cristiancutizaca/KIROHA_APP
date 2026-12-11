@@ -206,6 +206,16 @@ class BrowseMangaSourceViewModel(
         persistBrowseQuery()
     }
 
+    internal fun restoreBrowsePosition(): BrowseSourceSessionStore.Position? {
+        if (isBrowseIncognito || state.value.searchGeneration != 0L) return null
+        return BrowseSourceSessionStore.restorePosition(context, "manga", sourceId, state.value.listing.query)
+    }
+
+    internal fun rememberBrowsePosition(query: String?, position: BrowseSourceSessionStore.Position) {
+        if (isBrowseIncognito || state.value.listing.query != query) return
+        BrowseSourceSessionStore.rememberPosition(context, "manga", sourceId, query, position)
+    }
+
     private fun persistBrowseQuery() {
         if (isBrowseIncognito) return
         BrowseSourceSessionStore.remember(

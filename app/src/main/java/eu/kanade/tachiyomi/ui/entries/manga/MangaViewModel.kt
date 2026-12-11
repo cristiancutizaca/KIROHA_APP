@@ -53,6 +53,7 @@ import eu.kanade.tachiyomi.data.download.manga.model.MangaDownload
 import eu.kanade.tachiyomi.data.track.EnhancedMangaTracker
 import eu.kanade.tachiyomi.data.track.TrackerManager
 import eu.kanade.tachiyomi.network.HttpException
+import eu.kanade.tachiyomi.source.CatalogueSource
 import eu.kanade.tachiyomi.source.MangaSource
 import eu.kanade.tachiyomi.ui.entries.manga.RelatedManga.Companion.isLoading
 import eu.kanade.tachiyomi.ui.entries.manga.RelatedManga.Companion.removeDuplicates
@@ -71,9 +72,13 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import logcat.LogPriority
 import mihon.domain.items.chapter.interactor.FilterChaptersForDownload
 import tachiyomi.core.common.i18n.stringResource
@@ -300,8 +305,8 @@ class MangaViewModel(
             updateSuccessState { it.copy(isRefreshingData = false) }
 
             // KMK -->
-            // Fetch related mangas
-            fetchRelatedMangasFromSource()
+            // Recommendations run separately from the chapter/detail loading path.
+            viewModelScope.launchIO { fetchRelatedMangasFromSource() }
             // KMK <--
         }
     }
@@ -326,63 +331,98 @@ class MangaViewModel(
         updateSuccessState { it.copy(isRelatedMangasFetched = state) }
     }
 
+    private val relatedMangasMutex = Mutex()
+    private var fullRelatedSearchFinished = false
+
     /**
-     * Requests a list of related mangas from the source.
+     * Requests related manga without resetting an active extension search.
      */
     internal suspend fun fetchRelatedMangasFromSource(onDemand: Boolean = false, onFinish: (() -> Unit)? = null) {
-        val expandRelatedMangas = uiPreferences.expandRelatedAnimes.get()
-        // Opening a result must not start unrelated page-1 searches on the same
-        // extension instance: cursor-based sources can lose their active listing.
-        // Keep related titles available through the explicit related-title screen.
-        if (!onDemand && (isFromSource || !expandRelatedMangas)) return
+        if (!onDemand && !uiPreferences.expandRelatedAnimes.get()) return
 
-        // start fetching related mangas
-        setRelatedMangasFetchedStatus(false)
-
-        fun exceptionHandler(e: Throwable) {
-            if (e is UnsupportedOperationException) return
-            logcat(LogPriority.ERROR, e)
-            val message = with(context) { e.formattedMessage }
-
-            viewModelScope.launch {
-                snackbarHostState.showSnackbar(message = message)
+        relatedMangasMutex.withLock {
+            val entry = successState ?: return@withLock
+            if (fullRelatedSearchFinished || (!onDemand && entry.isRelatedMangasFetched == true)) {
+                onFinish?.invoke()
+                return@withLock
             }
-        }
-        val state = successState ?: return
-        val relatedMangasEnabled = sourcePreferences.relatedAnimes.get()
+            val source = entry.source
+            val nativeOnly = isFromSource && !onDemand
+            setRelatedMangasFetchedStatus(false)
 
-        try {
-            if (state.source !is StubMangaSource && relatedMangasEnabled) {
-                state.source.getRelatedMangaList(state.manga.toSManga(), { e -> exceptionHandler(e) }) { pair, _ ->
-                    /* Push found related mangas into collection */
-                    val relatedManga = RelatedManga.Success.fromPair(pair) { mangaList ->
-                        mangaList.map {
-                            it.toDomainManga(state.source.id)
-                        }
-                    }
+            fun exceptionHandler(error: Throwable) {
+                if (error is CancellationException) return
+                if (error is UnsupportedOperationException) return
+                logcat(LogPriority.WARN, error)
+            }
 
-                    updateSuccessState { successState ->
-                        val relatedMangaCollection =
-                            successState.relatedMangaCollection
-                                ?.toMutableList()
-                                ?.apply { add(relatedManga) }
-                                ?: listOf(relatedManga)
-                        successState.copy(relatedMangaCollection = relatedMangaCollection)
-                    }
+            suspend fun push(pair: Pair<String, List<eu.kanade.tachiyomi.source.model.SManga>>) {
+                val related = RelatedManga.Success.fromPair(pair) { mangas ->
+                    mangas.map { it.toDomainManga(source.id) }
+                }
+                updateSuccessState { current ->
+                    current.copy(relatedMangaCollection = current.relatedMangaCollection.orEmpty() + related)
                 }
             }
-        } catch (e: UnsupportedOperationException) {
-            // Ignore for sources that don't implement related manga
-        } catch (e: Exception) {
-            exceptionHandler(e)
-        } finally {
-            if (onFinish != null) {
-                onFinish()
-            } else {
+
+            try {
+                if (source !is StubMangaSource && sourcePreferences.relatedAnimes.get()) {
+                    if (nativeOnly && source is CatalogueSource) {
+                        // Native site recommendations do not start the generic page-one
+                        // keyword searches that invalidate stateful extension cursors.
+                        if (!source.disableRelatedMangas && source.supportsRelatedMangas) {
+                            withTimeoutOrNull(15_000L) {
+                                source.getRelatedMangaListByExtension(entry.manga.toSManga()) { pair, _ -> push(pair) }
+                            }
+                        }
+                        // For older extensions, reuse relevant local favorites without
+                        // touching the active remote search. Full search remains explicit.
+                        if (!source.disableRelatedMangas && successState?.relatedMangaCollection.isNullOrEmpty()) {
+                            val tags = entry.manga.genre.orEmpty().map { it.lowercase() }.toSet()
+                            if (tags.isNotEmpty()) {
+                                val matches = withTimeoutOrNull(5_000L) {
+                                    mangaRepository.getMangaFavoritesBySourceId(source.id).first()
+                                        .asSequence()
+                                        .filter { it.url != entry.manga.url }
+                                        .map { candidate ->
+                                            candidate to candidate.genre.orEmpty().count { it.lowercase() in tags }
+                                        }
+                                        .filter { it.second > 0 }
+                                        .sortedByDescending { it.second }
+                                        .take(24)
+                                        .map { it.first }
+                                        .toList()
+                                }.orEmpty()
+                                if (matches.isNotEmpty()) {
+                                    updateSuccessState { current ->
+                                        current.copy(
+                                            relatedMangaCollection = current.relatedMangaCollection.orEmpty() +
+                                                RelatedManga.Success(entry.manga.title, matches),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    } else if (!nativeOnly) {
+                        withTimeoutOrNull(30_000L) {
+                            source.getRelatedMangaList(entry.manga.toSManga(), ::exceptionHandler) { pair, _ ->
+                                push(pair)
+                            }
+                            fullRelatedSearchFinished = true
+                        }
+                    }
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                exceptionHandler(error)
+            } finally {
                 setRelatedMangasFetchedStatus(true)
+                onFinish?.invoke()
             }
         }
     }
+
 
     @Composable
     fun getManga(initialManga: Manga): RuntimeState<Manga> {

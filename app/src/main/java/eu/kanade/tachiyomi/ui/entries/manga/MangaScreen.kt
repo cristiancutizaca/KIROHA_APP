@@ -404,7 +404,7 @@ class MangaScreen(
             },
             getMangaState = { viewModel.getManga(initialManga = it) },
             onRelatedMangasScreenClick = {
-                if (successState.isRelatedMangasFetched == null) {
+                if (successState.isRelatedMangasFetched != false || successState.isFromSource) {
                     scope.launchIO { viewModel.fetchRelatedMangasFromSource(onDemand = true) }
                 }
                 showRelatedMangasScreen()

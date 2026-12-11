@@ -514,7 +514,7 @@ private fun MangaScreenSmallImpl(
                         relatedMangasEnabled
                     ) {
                         if (expandRelatedMangas) {
-                            if (state.relatedMangasSorted?.isNotEmpty() != false) {
+                            if (state.relatedMangasSorted?.isNotEmpty() != false || state.isFromSource) {
                                 item(
                                     key = "divider_related_mangas_top",
                                 ) { HorizontalDivider() }
@@ -821,7 +821,7 @@ fun MangaScreenLargeImpl(
                             relatedMangasEnabled
                         ) {
                             if (expandRelatedMangas) {
-                                if (state.relatedMangasSorted?.isNotEmpty() != false) {
+                                if (state.relatedMangasSorted?.isNotEmpty() != false || state.isFromSource) {
                                     HorizontalDivider()
                                     RelatedAnimeTitle(
                                         title = stringResource(TLMR.strings.pref_source_related_mangas),

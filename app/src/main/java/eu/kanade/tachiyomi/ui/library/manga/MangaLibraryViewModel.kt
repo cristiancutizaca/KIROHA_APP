@@ -45,6 +45,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
@@ -140,6 +141,8 @@ class MangaLibraryViewModel(
                     isLibraryEmpty = it.isLibraryEmpty,
                     hasActiveFilters = it.hasActiveFilters,
                     checkingDownloads = it.checkingDownloads,
+                    searchQuery = it.searchQuery,
+                    groupType = it.groupType,
                 )
             } ?: State(),
         )
@@ -178,6 +181,8 @@ class MangaLibraryViewModel(
                     isLibraryEmpty = shelf.library.values.all { it.isEmpty() },
                     hasActiveFilters = prefs.hasFilters || trackingFilter.values.any { it != TriState.DISABLED },
                     checkingDownloads = prefs.downloadFilter != TriState.DISABLED && shelf.checkingDownloads,
+                    searchQuery = searchQuery,
+                    groupType = groupType,
                 )
             }.collectLatest { result ->
                 lastRenderedLibrary = result
@@ -443,16 +448,27 @@ class MangaLibraryViewModel(
         val downloadCountCache = HashMap<Triple<Long, String, String>, Int>()
         var countRevision = -1L
 
+        val libraryRows = getLibraryManga.subscribe()
+            .shareIn(viewModelScope, SharingStarted.Lazily, replay = 1)
+        val downloadRevisions = downloadCache.changes.runningFold(0L) { revision, _ -> revision + 1 }
+            .shareIn(viewModelScope, SharingStarted.Lazily, replay = 1)
+        val checkingLegacyDownloads = MutableStateFlow(true)
+        // Legacy indexing can normalize thousands of titles. Do not make the
+        // first library render wait for it; publish verified counters as they arrive.
+        viewModelScope.launchIO {
+            combine(libraryRows, downloadRevisions) { rows, _ -> rows }
+                .collect { rows -> checkingLegacyDownloads.value = downloadCache.checkLegacyDownloads(rows) }
+        }
+
         val libraryMangasFlow = combine(
-            getLibraryManga.subscribe(),
+            libraryRows,
             badgePreferences,
-            downloadCache.changes.runningFold(0L) { revision, _ -> revision + 1 },
+            downloadRevisions,
         ) { libraryMangaList, badges, downloadRevision ->
             if (countRevision != downloadRevision) {
                 countRevision = downloadRevision
                 downloadCountCache.clear()
             }
-            val checkingDownloads = downloadCache.checkLegacyDownloads(libraryMangaList)
             val downloadCounts = HashMap<Long, Int>()
             // Source names/languages are shared by thousands of titles. Resolve once per source.
             val sources = HashMap<Long, Pair<String, String>>()
@@ -499,10 +515,10 @@ class MangaLibraryViewModel(
                     )
                 }
                 .groupBy { it.libraryManga.category }
-            entries to checkingDownloads
+            entries
         }
 
-        return combine(getCategories.subscribe(), libraryMangasFlow) { categories, (libraryManga, checkingDownloads) ->
+        return combine(getCategories.subscribe(), libraryMangasFlow, checkingLegacyDownloads) { categories, libraryManga, checkingDownloads ->
             val displayCategories = if (libraryManga.isNotEmpty() && !libraryManga.containsKey(0)) {
                 categories.fastFilterNot { it.isSystemCategory }
             } else {
@@ -1023,6 +1039,8 @@ class MangaLibraryViewModel(
         val isLibraryEmpty: Boolean,
         val hasActiveFilters: Boolean,
         val checkingDownloads: Boolean,
+        val searchQuery: String?,
+        val groupType: Int,
     )
 
     private data class BadgePreferences(

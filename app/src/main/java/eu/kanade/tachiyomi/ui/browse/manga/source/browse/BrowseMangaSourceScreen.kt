@@ -33,6 +33,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.onSizeChanged
@@ -56,6 +57,7 @@ import eu.kanade.presentation.util.AssistContentScreen
 import eu.kanade.presentation.util.Screen
 import eu.kanade.tachiyomi.BuildConfig
 import eu.kanade.tachiyomi.ui.browse.BrowseSourceViewModelStore
+import eu.kanade.tachiyomi.ui.browse.BrowseSourceSessionStore
 import eu.kanade.tachiyomi.core.common.Constants
 import eu.kanade.tachiyomi.source.CatalogueSource
 import eu.kanade.tachiyomi.source.online.HttpSource
@@ -68,6 +70,10 @@ import eu.kanade.tachiyomi.ui.entries.manga.MangaScreen
 import eu.kanade.tachiyomi.ui.webview.WebViewScreen
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.withTimeoutOrNull
+import androidx.paging.LoadState
 import kotlinx.coroutines.flow.receiveAsFlow
 import androidx.paging.compose.collectAsLazyPagingItems
 import tachiyomi.core.common.util.lang.launchIO
@@ -257,9 +263,43 @@ data class BrowseMangaSourceScreen(
             // Retaining an old index after Paging replaces 60 items with 25 can crash.
             key(state.searchGeneration) {
                 val scroll = owner.scrollState(state.searchGeneration)
+                val mangaList = viewModel.mangaPagerFlow.collectAsLazyPagingItems()
+                val query = state.listing.query
+                LaunchedEffect(owner, state.searchGeneration, mangaList) {
+                    val saved = viewModel.restoreBrowsePosition()
+                    if (saved != null && scroll.grid.firstVisibleItemIndex == 0 && scroll.list.firstVisibleItemIndex == 0) {
+                        val target = maxOf(saved.gridIndex, saved.listIndex)
+                        if (target > 0 || saved.gridOffset > 0 || saved.listOffset > 0) {
+                            withTimeoutOrNull(20_000L) {
+                                snapshotFlow { mangaList.itemCount }.first { it > 0 }
+                                // Request pages through Paging, never start a second search.
+                                repeat(40) {
+                                    val count = mangaList.itemCount
+                                    if (target < count) return@withTimeoutOrNull
+                                    if (mangaList.loadState.append.endOfPaginationReached || mangaList.loadState.append is LoadState.Error) return@withTimeoutOrNull
+                                    mangaList[count - 1]
+                                    snapshotFlow { mangaList.itemCount to mangaList.loadState.append }
+                                        .first { (size, load) -> size > count || load.endOfPaginationReached || load is LoadState.Error }
+                                }
+                            }
+                            if (mangaList.itemCount > 0) {
+                                scroll.grid.scrollToItem(saved.gridIndex.coerceAtMost(mangaList.itemCount - 1), saved.gridOffset)
+                                scroll.list.scrollToItem(saved.listIndex.coerceAtMost(mangaList.itemCount - 1), saved.listOffset)
+                            }
+                        }
+                    }
+                    snapshotFlow {
+                        BrowseSourceSessionStore.Position(
+                            scroll.grid.firstVisibleItemIndex, scroll.grid.firstVisibleItemScrollOffset,
+                            scroll.list.firstVisibleItemIndex, scroll.list.firstVisibleItemScrollOffset,
+                        )
+                    }.debounce(350L).collectLatest { position ->
+                        if (mangaList.itemCount > 0) viewModel.rememberBrowsePosition(query, position)
+                    }
+                }
                 BrowseSourceContent(
                     source = viewModel.source,
-                    mangaList = viewModel.mangaPagerFlow.collectAsLazyPagingItems(),
+                    mangaList = mangaList,
                     gridState = scroll.grid,
                     listState = scroll.list,
                     columns = viewModel.getColumnsPreference(LocalConfiguration.current.orientation),
