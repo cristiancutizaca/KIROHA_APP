@@ -202,6 +202,7 @@ class MangaDownloadManager(
         sourceId: Long,
         skipCache: Boolean = false,
         mangaUrl: String? = null,
+        allowUiPreview: Boolean = false,
     ): Boolean {
         return cache.isChapterDownloaded(
             chapterName = chapterName,
@@ -211,6 +212,7 @@ class MangaDownloadManager(
             sourceId = sourceId,
             skipCache = skipCache,
             mangaUrl = mangaUrl,
+            allowUiPreview = allowUiPreview,
         )
     }
 

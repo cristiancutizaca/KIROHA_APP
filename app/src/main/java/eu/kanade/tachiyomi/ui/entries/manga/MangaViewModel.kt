@@ -852,6 +852,7 @@ class MangaViewModel(
                     manga.title,
                     manga.source,
                     mangaUrl = manga.url,
+                    allowUiPreview = true,
                 )
             }
             val downloadState = when {

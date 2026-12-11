@@ -265,6 +265,10 @@ data class BrowseMangaSourceScreen(
                 val scroll = owner.scrollState(state.searchGeneration)
                 val mangaList = viewModel.mangaPagerFlow.collectAsLazyPagingItems()
                 val query = state.listing.query
+                fun capturePosition() = BrowseSourceSessionStore.Position(
+                    scroll.grid.firstVisibleItemIndex, scroll.grid.firstVisibleItemScrollOffset,
+                    scroll.list.firstVisibleItemIndex, scroll.list.firstVisibleItemScrollOffset,
+                )
                 LaunchedEffect(owner, state.searchGeneration, mangaList) {
                     val saved = viewModel.restoreBrowsePosition()
                     if (saved != null && scroll.grid.firstVisibleItemIndex == 0 && scroll.list.firstVisibleItemIndex == 0) {
@@ -291,12 +295,7 @@ data class BrowseMangaSourceScreen(
                             }
                         }
                     }
-                    snapshotFlow {
-                        BrowseSourceSessionStore.Position(
-                            scroll.grid.firstVisibleItemIndex, scroll.grid.firstVisibleItemScrollOffset,
-                            scroll.list.firstVisibleItemIndex, scroll.list.firstVisibleItemScrollOffset,
-                        )
-                    }.debounce(350L).collectLatest { position ->
+                    snapshotFlow { capturePosition() }.debounce(350L).collectLatest { position ->
                         if (mangaList.itemCount > 0) viewModel.rememberBrowsePosition(query, position)
                     }
                 }
@@ -314,7 +313,11 @@ data class BrowseMangaSourceScreen(
                     onWebViewClick = onWebViewClick,
                     onHelpClick = { uriHandler.openUri(Constants.URL_HELP) },
                     onLocalSourceHelpClick = onHelpClick,
-                    onMangaClick = { navigator.push((MangaScreen(it.id, true))) },
+                    onMangaClick = {
+                        // Persist immediately, before navigation cancels the debounced collector.
+                        viewModel.rememberBrowsePosition(query, capturePosition())
+                        navigator.push(MangaScreen(it.id, true))
+                    },
                     onMangaLongClick = { manga ->
                         scope.launchIO {
                             val duplicateManga = viewModel.getDuplicateLibraryManga(manga)

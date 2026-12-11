@@ -117,7 +117,11 @@ class MangaDownloadCache(
         .debounce(1.seconds) // Don't notify if it finishes quickly enough
         .stateIn(scope, SharingStarted.WhileSubscribed(), false)
 
+    // Keep the download index across Android's cache eviction and app restarts.
+    // Existing installations can still read the previous cache file once.
     private val diskCacheFile: File
+        get() = File(context.filesDir, "dl_index_cache_v4")
+    private val oldDiskCacheFile: File
         get() = File(context.cacheDir, "dl_index_cache_v4")
 
     private val rootDownloadsDirMutex = Mutex()
@@ -165,16 +169,27 @@ class MangaDownloadCache(
                         synchronized(this@MangaDownloadCache) {
                             if (legacyIndexState == null) {
                                 legacyIndexState = LegacyIndexState(rootUri, records.toMutableMap())
+                                // These are provisional UI matches only. File opening and
+                                // enqueueing still verify the actual download on disk.
+                                legacyPreviews = records.mapValues { (_, record) ->
+                                    CachedLegacyManga(
+                                        record.libraryEntry.title,
+                                        record.libraryEntry.originalTitle,
+                                        record.restoreDownloads(),
+                                    )
+                                }
                             }
                         }
                     }
-                    if (diskCacheFile.exists()) {
-                        val diskCache = AtomicFile(diskCacheFile).openRead().use {
+                    val indexFile = if (diskCacheFile.exists()) diskCacheFile else oldDiskCacheFile
+                    if (indexFile.exists()) {
+                        val diskCache = AtomicFile(indexFile).openRead().use {
                             ProtoBuf.decodeFromByteArray<RootDirectory>(it.readBytes())
                         }
                         if (diskCache.dir?.uri == rootDownloadsDir.dir?.uri && diskCache.dir != null) {
                             rootDownloadsDir = diskCache
-                            lastRenew = diskCacheFile.lastModified()
+                            lastRenew = indexFile.lastModified()
+                            if (indexFile == oldDiskCacheFile) updateDiskCache()
                         }
                     }
                 }
@@ -237,13 +252,11 @@ class MangaDownloadCache(
             .distinctUntilChanged()
             .onEach { visible ->
                 if (!visible) {
-                    synchronized(this) {
-                        if (legacyLibraryScanJob?.isActive == true) {
-                            legacyLibraryRequest = null
-                            legacyLibraryScanJob?.cancel()
-                        }
-                    }
+                    // Do not cancel an already-running index on every task switch.
+                    // Android can reclaim the process; checkpoint completed records
+                    // so the next launch does not restart from zero.
                     legacyIndexWrites.trySend(Unit)
+                    if (lastRenew != 0L) updateDiskCache()
                 }
                 _changes.trySend(Unit)
             }
@@ -259,11 +272,19 @@ class MangaDownloadCache(
 
         storageManager.changes
             .onEach {
-                rootDownloadsDirMutex.withLock {
+                diskCacheReady.first { it }
+                val changedRoot = rootDownloadsDirMutex.withLock {
                     val root = storageManager.getDownloadsDirectory()
-                    if (rootDownloadsDir.dir?.uri != root?.uri) rootDownloadsDir = RootDirectory(root)
+                    // A temporarily unavailable volume is not evidence that the
+                    // user deleted the download index.
+                    if (root != null && rootDownloadsDir.dir?.uri != root.uri) {
+                        rootDownloadsDir = RootDirectory(root)
+                        true
+                    } else {
+                        false
+                    }
                 }
-                invalidateCache()
+                if (changedRoot) invalidateCache() else renewCache()
             }
             .launchIn(scope)
     }
@@ -285,6 +306,7 @@ class MangaDownloadCache(
         sourceId: Long,
         skipCache: Boolean,
         mangaUrl: String? = null,
+        allowUiPreview: Boolean = false,
     ): Boolean {
         if (mangaUrl.isNullOrBlank()) return false
         val key = LegacyMangaKey(sourceId, mangaUrl)
@@ -312,11 +334,14 @@ class MangaDownloadCache(
         if (cachedLegacy?.files?.containsKey(chapterUrl) == true) return true
         if (cachedLegacy != null && chapterUrl in cachedLegacy.chapterUrls) return false
 
+        val previewDownloaded = allowUiPreview && legacyPreviews[key]
+            ?.takeIf { it.title == mangaTitle }
+            ?.downloads?.files?.containsKey(chapterUrl) == true
         val mayHaveLegacy = cachedLegacy != null || !provider.isLegacyMangaTitleKnownAbsent(mangaTitle, sourceId)
         if (mayHaveLegacy && legacyLookupInFlight.add(key)) {
             if (legacyLookupRequests.trySend(key).isFailure) legacyLookupInFlight.remove(key)
         }
-        return false
+        return previewDownloaded
     }
 
     /** Resolve the local file even if the library has not finished indexing it yet. */
@@ -559,7 +584,8 @@ class MangaDownloadCache(
         request: Map<LegacyMangaKey, LegacyMangaIndex.LibraryEntry>,
         onVerified: (String, LegacyMangaKey, CachedLegacyManga, LegacyMangaIndex.Record?) -> Unit,
     ): Map<LegacyMangaKey, CachedLegacyManga> {
-        val root = storageManager.getDownloadsDirectory() ?: return emptyMap()
+        val root = storageManager.getDownloadsDirectory()
+            ?: error("Download directory temporarily unavailable")
         val rootUri = root.uri.toString()
         val existing = synchronized(this) {
             legacyIndexState?.takeIf { it.rootUri == rootUri }?.records?.toMap().orEmpty()
@@ -765,16 +791,27 @@ class MangaDownloadCache(
     @Synchronized
     fun invalidateCache(keepLegacyDownloads: Boolean = false) {
         legacyGeneration.incrementAndGet()
-        legacyPreviews = emptyMap()
         legacyRecordsSinceCheckpoint = 0
         if (!keepLegacyDownloads) {
+            legacyPreviews = emptyMap()
             legacyDownloads.clear()
             legacyMatchesFromLibrary.clear()
         }
         legacyLibraryScanJob?.cancel()
         legacyLibraryRequest = null
-        legacyIndexState = rootDownloadsDir.dir?.uri?.toString()?.let {
-            LegacyIndexState(it, dirty = true)
+        val rootUri = rootDownloadsDir.dir?.uri?.toString()
+        val previousIndex = legacyIndexState
+        legacyIndexState = rootUri?.let { uri ->
+            if (keepLegacyDownloads && previousIndex?.rootUri == uri) {
+                // Retain previously verified UI data while forcing revalidation.
+                LegacyIndexState(
+                    uri,
+                    previousIndex.records.mapValues { (_, record) -> record.copy(verifiedAt = 0L) }.toMutableMap(),
+                    dirty = true,
+                )
+            } else {
+                LegacyIndexState(uri, dirty = true)
+            }
         }
         legacyIndexWrites.trySend(Unit)
         provider.invalidateLegacyFolderIndex()
@@ -811,9 +848,11 @@ class MangaDownloadCache(
                 val sourceMap = getSources().associate { provider.getSourceDirName(it).lowercase() to it.id }
 
                 rootDownloadsDirMutex.withLock {
-                    val updatedRootDir = RootDirectory(storageManager.getDownloadsDirectory())
+                    val root = storageManager.getDownloadsDirectory()
+                        ?: error("Download directory temporarily unavailable")
+                    val updatedRootDir = RootDirectory(root)
 
-                    updatedRootDir.sourceDirs = updatedRootDir.dir?.listFiles().orEmpty()
+                    updatedRootDir.sourceDirs = root.listFiles().orEmpty()
                         .filter { it.isDirectory && !it.name.isNullOrBlank() }
                         .mapNotNull { dir ->
                             val sourceId = sourceMap[dir.name!!.lowercase()]
@@ -899,6 +938,7 @@ class MangaDownloadCache(
                     try {
                         stream.write(bytes)
                         file.finishWrite(stream)
+                        AtomicFile(oldDiskCacheFile).delete()
                     } catch (failure: Throwable) {
                         file.failWrite(stream)
                         throw failure
