@@ -3,6 +3,7 @@ package eu.kanade.tachiyomi.ui.library.manga
 import androidx.lifecycle.viewModelScope
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.verify
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -53,13 +54,16 @@ class MangaLibraryViewModelTest {
         val counts = MutableStateFlow(initialDownloaded)
         val changes = MutableSharedFlow<Unit>(replay = 1).apply { tryEmit(Unit) }
         val source = StubMangaSource(42, "en", "Test")
+        val tracking = mockk<tachiyomi.domain.track.manga.interactor.GetTracksPerManga> {
+            every { subscribe() } returns flowOf(emptyMap())
+        }
 
         Dispatchers.setMain(UnconfinedTestDispatcher())
         try {
             val viewModel = MangaLibraryViewModel(
                 getLibraryManga = mockk { every { subscribe() } returns flowOf(library) },
                 getCategories = mockk { every { subscribe() } returns flowOf(listOf(category)) },
-                getTracksPerManga = mockk { every { subscribe() } returns flowOf(emptyMap()) },
+                getTracksPerManga = tracking,
                 getNextChapters = mockk(),
                 getChaptersByMangaId = mockk(),
                 setReadStatus = mockk(),
@@ -101,6 +105,7 @@ class MangaLibraryViewModelTest {
                 withTimeout(60_000) {
                     val unfiltered = viewModel.state.first { !it.isLoading && it.getLibraryItemsByPage(0).size == librarySize }
                     assertEquals(librarySize, unfiltered.getLibraryItemsByPage(0).size)
+                    verify(exactly = 0) { tracking.subscribe() }
 
                     filter.set(TriState.ENABLED_IS)
                     val filtered = viewModel.state.first { it.hasActiveFilters && it.getLibraryItemsByPage(0).size == downloadedTitles }

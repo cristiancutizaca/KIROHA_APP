@@ -41,6 +41,7 @@ import kotlinx.collections.immutable.PersistentList
 import kotlinx.collections.immutable.mutate
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toImmutableList
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -48,9 +49,11 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.map
@@ -58,12 +61,10 @@ import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.runningFold
 import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.runBlocking
 import mihon.domain.library.model.search.QueryNode
 import mihon.feature.library.matches
 import tachiyomi.core.common.preference.CheckboxState
 import tachiyomi.core.common.preference.TriState
-import tachiyomi.core.common.util.lang.compareToWithCollator
 import tachiyomi.core.common.util.lang.launchIO
 import tachiyomi.core.common.util.lang.launchNonCancellable
 import tachiyomi.core.common.util.lang.withIOContext
@@ -89,6 +90,8 @@ import tachiyomi.domain.track.manga.interactor.GetTracksPerManga
 import tachiyomi.domain.track.manga.model.MangaTrack
 import tachiyomi.source.local.entries.manga.LocalMangaSource
 import tachiyomi.source.local.entries.manga.isLocal
+import java.text.Collator
+import java.util.Locale
 import kotlin.random.Random
 import kotlin.time.Duration.Companion.seconds
 
@@ -156,19 +159,40 @@ class MangaLibraryViewModel(
             .distinctUntilChanged()
             .shareIn(viewModelScope, SharingStarted.Lazily, replay = 1)
 
+        val categories = getCategories.subscribe()
+            .distinctUntilChanged()
+            .flowOn(Dispatchers.IO)
+            .shareIn(viewModelScope, SharingStarted.Lazily, replay = 1)
+        val trackingFilters = getTrackingFilterFlow()
+            .distinctUntilChanged()
+            .shareIn(viewModelScope, SharingStarted.Lazily, replay = 1)
+        val grouping = combine(
+            state.map { it.groupType }.distinctUntilChanged(),
+            libraryPreferences.mangaSortingMode.changes(),
+            ::Pair,
+        ).distinctUntilChanged().shareIn(viewModelScope, SharingStarted.Lazily, replay = 1)
+        // Like Mihon, do not load all tracking records for the normal library.
+        val tracks = combine(categories, trackingFilters, grouping) { cats, filters, (group, sort) ->
+            filters.values.any { it != TriState.DISABLED } ||
+                group == MangaLibraryGroup.BY_TRACK_STATUS ||
+                if (group == MangaLibraryGroup.BY_DEFAULT) {
+                    cats.any { it.sort.type == MangaLibrarySort.Type.TrackerMean }
+                } else {
+                    sort.type == MangaLibrarySort.Type.TrackerMean
+                }
+        }.distinctUntilChanged().flatMapLatest { needed ->
+            if (needed) getTracksPerManga.subscribe() else flowOf(emptyMap())
+        }
+
         viewModelScope.launchIO {
             combine(
                 state.map { it.searchQuery }.distinctUntilChanged().debounce(0.25.seconds),
-                getLibraryFlow(itemPreferences.map { it.badges }.distinctUntilChanged()),
-                getTracksPerManga.subscribe(),
-                combine(itemPreferences, getTrackingFilterFlow(), ::Pair),
-                combine(
-                    state.map { it.groupType }.distinctUntilChanged(),
-                    libraryPreferences.mangaSortingMode.changes(),
-                    ::Pair,
-                ),
+                getLibraryFlow(itemPreferences.map { it.badges }.distinctUntilChanged(), categories),
+                tracks,
+                combine(itemPreferences, trackingFilters, ::Pair),
+                grouping,
             ) { searchQuery, shelf, tracks, (prefs, trackingFilter), (groupType, sort) ->
-                val grouped = shelf.library.applyGrouping(groupType)
+                val grouped = shelf.library.applyGrouping(groupType, tracks)
                 val query = searchQuery?.takeIf(String::isNotEmpty)?.let { QueryNode.from(it) }
                 val groupSort = sort.takeIf { groupType != MangaLibraryGroup.BY_DEFAULT }
                 val results = grouped.applyFilters(tracks, trackingFilter, prefs)
@@ -184,7 +208,7 @@ class MangaLibraryViewModel(
                     searchQuery = searchQuery,
                     groupType = groupType,
                 )
-            }.collectLatest { result ->
+            }.flowOn(Dispatchers.Default).conflate().collectLatest { result ->
                 lastRenderedLibrary = result
                 state.update { current ->
                     current.copy(
@@ -309,8 +333,15 @@ class MangaLibraryViewModel(
         groupSort: MangaLibrarySort? = null,
         loggedInTrackerIds: Set<Long>,
     ): MangaLibraryMap {
+        // One Collator per sort, rather than sharing a mutable Collator across
+        // manga/anime workers; calculate each title's collation key once.
+        val collator = Collator.getInstance(Locale.getDefault()).apply { strength = Collator.PRIMARY }
+        val titleKeys = HashMap<Long, java.text.CollationKey>()
+        fun titleKey(item: MangaLibraryItem) = titleKeys.getOrPut(item.id) {
+            collator.getCollationKey(item.manga.title.lowercase())
+        }
         val sortAlphabetically: (MangaLibraryItem, MangaLibraryItem) -> Int = { i1, i2 ->
-            i1.libraryManga.manga.title.lowercase().compareToWithCollator(i2.libraryManga.manga.title.lowercase())
+            titleKey(i1).compareTo(titleKey(i2))
         }
 
         val defaultTrackerScoreSortValue = -1.0
@@ -329,13 +360,9 @@ class MangaLibraryViewModel(
         }
 
         fun MangaLibrarySort.comparator(): Comparator<MangaLibraryItem> = Comparator { i1, i2 ->
-            // SY -->
-            // Use groupSort when provided, otherwise use the sort from the category
-            val currentSort = when {
-                groupSort != null -> groupSort
-                else -> keys.find { it.id == i1.libraryManga.category }?.sort ?: MangaLibrarySort.default
-            }
-            // SY <--
+            // The comparator is chosen once for the displayed category/group.
+            // Comparing entries by their original category can be inconsistent.
+            val currentSort = this
             when (currentSort.type) {
                 MangaLibrarySort.Type.Alphabetical -> {
                     sortAlphabetically(i1, i2)
@@ -389,12 +416,10 @@ class MangaLibraryViewModel(
         }
 
         return mapValues { (key, value) ->
-            if (key.sort.type == MangaLibrarySort.Type.Random) {
+            val sortMode = groupSort ?: key.sort
+            if (sortMode.type == MangaLibrarySort.Type.Random) {
                 return@mapValues value.shuffled(Random(libraryPreferences.randomMangaSortSeed.get()))
             }
-
-            // Use groupSort if we're in a grouped mode, otherwise use the category's sort
-            val sortMode = groupSort ?: key.sort
             val comparator = sortMode.comparator()
                 .let { if (sortMode.isAscending) it else it.reversed() }
                 .thenComparator(sortAlphabetically)
@@ -441,7 +466,10 @@ class MangaLibraryViewModel(
     /**
      * Get the categories and all its manga from the database.
      */
-    private fun getLibraryFlow(badgePreferences: Flow<BadgePreferences>): Flow<LibrarySnapshot> {
+    private fun getLibraryFlow(
+        badgePreferences: Flow<BadgePreferences>,
+        categoriesFlow: Flow<List<Category>>,
+    ): Flow<LibrarySnapshot> {
         // Reuse verified disk counters while read progress changes. A chapter/
         // episode being marked read updates the database, not download files;
         // rescanning every download on each read made large libraries freeze.
@@ -449,6 +477,7 @@ class MangaLibraryViewModel(
         var countRevision = -1L
 
         val libraryRows = getLibraryManga.subscribe()
+            .flowOn(Dispatchers.IO)
             .shareIn(viewModelScope, SharingStarted.Lazily, replay = 1)
         val downloadRevisions = downloadCache.changes.runningFold(0L) { revision, _ -> revision + 1 }
             .shareIn(viewModelScope, SharingStarted.Lazily, replay = 1)
@@ -518,7 +547,7 @@ class MangaLibraryViewModel(
             entries
         }
 
-        return combine(getCategories.subscribe(), libraryMangasFlow, checkingLegacyDownloads) { categories, libraryManga, checkingDownloads ->
+        return combine(categoriesFlow, libraryMangasFlow, checkingLegacyDownloads) { categories, libraryManga, checkingDownloads ->
             val displayCategories = if (libraryManga.isNotEmpty() && !libraryManga.containsKey(0)) {
                 categories.fastFilterNot { it.isSystemCategory }
             } else {
@@ -530,7 +559,10 @@ class MangaLibraryViewModel(
     }
 
     // SY -->
-    private fun MangaLibraryMap.applyGrouping(groupType: Int): MangaLibraryMap {
+    private fun MangaLibraryMap.applyGrouping(
+        groupType: Int,
+        tracks: Map<Long, List<MangaTrack>>,
+    ): MangaLibraryMap {
         val items = when (groupType) {
             MangaLibraryGroup.BY_DEFAULT -> this
 
@@ -551,6 +583,7 @@ class MangaLibraryViewModel(
                 getGroupedMangaItems(
                     groupType = groupType,
                     libraryManga = this.values.flatten().distinctBy { it.libraryManga.manga.id },
+                    tracks = tracks,
                 )
             }
         }
@@ -916,11 +949,11 @@ class MangaLibraryViewModel(
     private fun getGroupedMangaItems(
         groupType: Int,
         libraryManga: List<MangaLibraryItem>,
+        tracks: Map<Long, List<MangaTrack>>,
     ): MangaLibraryMap {
         val context = preferences.context
         return when (groupType) {
             MangaLibraryGroup.BY_TRACK_STATUS -> {
-                val tracks = runBlocking { getTracks.await() }.groupBy { it.mangaId }
                 libraryManga.groupBy { item ->
                     val status = tracks[item.libraryManga.manga.id]?.firstNotNullOfOrNull { track ->
                         TrackStatus.parseTrackerStatus(track.trackerId, track.status)
@@ -973,9 +1006,11 @@ class MangaLibraryViewModel(
             }
 
             MangaLibraryGroup.BY_TAG -> {
-                val tags: List<String> = libraryManga.flatMap { item ->
-                    item.libraryManga.manga.genre?.distinct() ?: emptyList()
-                }
+                val tagOrder = libraryManga.asSequence()
+                    .flatMap { it.manga.genre.orEmpty().asSequence() }
+                    .distinct()
+                    .withIndex()
+                    .associate { it.value to it.index.toLong() }
                 libraryManga.flatMap { item ->
                     item.libraryManga.manga.genre?.distinct()?.map { genre ->
                         Pair(genre, item)
@@ -985,7 +1020,7 @@ class MangaLibraryViewModel(
                         Category(
                             id = genre.hashCode().toLong(),
                             name = genre,
-                            order = tags.indexOf(genre).takeUnless { it == -1 }?.toLong() ?: Long.MAX_VALUE,
+                            order = tagOrder[genre] ?: Long.MAX_VALUE,
                             flags = 0,
                             hidden = false,
                         )
