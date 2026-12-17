@@ -329,7 +329,7 @@ private fun MangaScreenSmallImpl(
 ) {
     val chapterListState = rememberLazyListState()
 
-    val (chapters, listItem, isAnySelected) = remember(state) {
+    val (chapters, listItem, isAnySelected) = remember(state.chapters, state.manga) {
         Triple(
             first = state.processedChapters,
             second = state.chapterListItems,
@@ -416,7 +416,7 @@ private fun MangaScreenSmallImpl(
         },
         snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
         floatingActionButton = {
-            val isFABVisible = remember(chapters) {
+            val isFABVisible = remember(chapters, isAnySelected) {
                 chapters.fastAny { !it.chapter.read } && !isAnySelected
             }
             SmallExtendedFloatingActionButton(
@@ -657,7 +657,7 @@ fun MangaScreenLargeImpl(
     val layoutDirection = LocalLayoutDirection.current
     val density = LocalDensity.current
 
-    val (chapters, listItem, isAnySelected) = remember(state) {
+    val (chapters, listItem, isAnySelected) = remember(state.chapters, state.manga) {
         Triple(
             first = state.processedChapters,
             second = state.chapterListItems,
@@ -741,7 +741,7 @@ fun MangaScreenLargeImpl(
         },
         snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
         floatingActionButton = {
-            val isFABVisible = remember(chapters) {
+            val isFABVisible = remember(chapters, isAnySelected) {
                 chapters.fastAny { !it.chapter.read } && !isAnySelected
             }
             SmallExtendedFloatingActionButton(
