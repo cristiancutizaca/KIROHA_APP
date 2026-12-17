@@ -23,6 +23,7 @@
     <string name="action_mark_as_unread">Marcar como no leído</string>
     <string name="action_mark_previous_as_read">Todo leído hasta aquí</string>
     <string name="action_download">Descargar</string>
+    <string name="download_preparing">Preparando descarga…</string>
     <string name="action_delete">Borrar</string>
     <string name="action_update_library">Actualizar biblioteca</string>
     <string name="action_edit">Editar</string>
