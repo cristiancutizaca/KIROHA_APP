@@ -1,6 +1,8 @@
 package eu.kanade.tachiyomi.ui.entries.manga
 
 import android.content.Context
+import android.os.SystemClock
+import android.util.LruCache
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
@@ -165,8 +167,32 @@ class MangaViewModel(
     private val coverCache: MangaCoverCache,
 ) : ViewModel() {
 
+    private data class DetailCacheKey(val mangaId: Long, val isFromSource: Boolean)
+
+    private data class DetailSnapshot(val state: State.Success, val savedAt: Long)
+
+    private companion object {
+        const val DETAIL_CACHE_TTL_MS = 20_000L
+        val recentDetails = LruCache<DetailCacheKey, DetailSnapshot>(8)
+    }
+
+    private val detailCacheKey = DetailCacheKey(mangaId, isFromSource)
+
+    @Volatile
+    private var hasLoadedLocalDetails = false
+
+    private fun restoreRecentDetail(): State {
+        val snapshot = recentDetails.remove(detailCacheKey) ?: return State.Loading
+        if (SystemClock.elapsedRealtime() - snapshot.savedAt >= DETAIL_CACHE_TTL_MS) return State.Loading
+        return if (sourcePreferences.relatedAnimes.get()) {
+            snapshot.state
+        } else {
+            snapshot.state.copy(relatedMangaCollection = null, isRelatedMangasFetched = null)
+        }
+    }
+
     val state: StateFlow<State>
-        field = MutableStateFlow<State>(State.Loading)
+        field = MutableStateFlow(restoreRecentDetail())
 
     @AssistedFactory
     @ManualViewModelAssistedFactoryKey
@@ -267,9 +293,12 @@ class MangaViewModel(
         observeDownloads()
 
         viewModelScope.launchIO {
-            val manga = getMangaAndChapters.awaitManga(mangaId)
-            val chapters = getMangaAndChapters.awaitChapters(mangaId, applyScanlatorFilter = true)
-                .toChapterListItems(manga)
+            val mangaDeferred = async { getMangaAndChapters.awaitManga(mangaId) }
+            val chaptersDeferred = async { getMangaAndChapters.awaitChapters(mangaId, applyScanlatorFilter = true) }
+            val availableScanlatorsDeferred = async { getAvailableScanlators.await(mangaId) }
+            val excludedScanlatorsDeferred = async { getExcludedScanlators.await(mangaId) }
+            val manga = mangaDeferred.await()
+            val chapters = chaptersDeferred.await().toChapterListItems(manga)
 
             if (!manga.favorite) {
                 setMangaDefaultChapterFlags.await(manga)
@@ -278,19 +307,29 @@ class MangaViewModel(
             val needRefreshInfo = !manga.initialized
             val needRefreshChapter = chapters.isEmpty()
 
-            // Show what we have earlier
-            state.update {
+            // Publish fresh local details without discarding valid suggestions on a quick revisit.
+            val availableScanlators = availableScanlatorsDeferred.await()
+            val excludedScanlators = excludedScanlatorsDeferred.await()
+            state.update { previous ->
+                val cached = (previous as? State.Success)?.takeIf {
+                    it.manga.source == manga.source && it.manga.url == manga.url &&
+                        it.manga.title == manga.title && it.manga.genre == manga.genre &&
+                        sourcePreferences.relatedAnimes.get()
+                }
                 State.Success(
                     manga = manga,
                     source = sourceManager.getOrStub(manga.source),
                     isFromSource = isFromSource,
                     chapters = chapters,
-                    availableScanlators = getAvailableScanlators.await(mangaId),
-                    excludedScanlators = getExcludedScanlators.await(mangaId),
+                    availableScanlators = availableScanlators,
+                    excludedScanlators = excludedScanlators,
                     isRefreshingData = needRefreshInfo || needRefreshChapter,
                     dialog = null,
+                    isRelatedMangasFetched = cached?.isRelatedMangasFetched,
+                    relatedMangaCollection = cached?.relatedMangaCollection,
                 )
             }
+            hasLoadedLocalDetails = true
 
             // Start observe tracking since it only needs mangaId
             observeTrackers()
@@ -312,6 +351,26 @@ class MangaViewModel(
             viewModelScope.launchIO { fetchRelatedMangasFromSource() }
             // KMK <--
         }
+    }
+
+    override fun onCleared() {
+        // Keep only a small, short-lived UI snapshot; never persist dialogs or selections.
+        val current = successState
+        if (hasLoadedLocalDetails && current != null && current.chapters.isNotEmpty() && current.manga.initialized) {
+            val related = current.relatedMangaCollection?.takeIf {
+                current.isRelatedMangasFetched == true && it.any { group -> group.isVisible() }
+            }
+            val snapshot = current.copy(
+                chapters = current.chapters.map { if (it.selected) it.copy(selected = false) else it },
+                isRefreshingData = false,
+                dialog = null,
+                hasPromptedToAddBefore = false,
+                relatedMangaCollection = related,
+                isRelatedMangasFetched = true.takeIf { related != null },
+            )
+            recentDetails.put(detailCacheKey, DetailSnapshot(snapshot, SystemClock.elapsedRealtime()))
+        }
+        super.onCleared()
     }
 
     fun fetchAllFromSource(manualFetch: Boolean = true) {
