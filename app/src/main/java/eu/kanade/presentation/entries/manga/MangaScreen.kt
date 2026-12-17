@@ -25,6 +25,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SmallExtendedFloatingActionButton
 import androidx.compose.material3.SnackbarHost
@@ -565,13 +566,17 @@ private fun MangaScreenSmallImpl(
                         val missingChaptersCount = remember(chapters) {
                             chapters.map { it.chapter.chapterNumber }.missingChaptersCount()
                         }
-                        ItemHeader(
-                            enabled = !isAnySelected,
-                            itemCount = chapters.size,
-                            missingItemsCount = missingChaptersCount,
-                            onClick = onFilterClicked,
-                            isManga = true,
-                        )
+                        if (state.chapters.isEmpty() && state.isRefreshingData) {
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        } else {
+                            ItemHeader(
+                                enabled = !isAnySelected,
+                                itemCount = chapters.size,
+                                missingItemsCount = missingChaptersCount,
+                                onClick = onFilterClicked,
+                                isManga = true,
+                            )
+                        }
                     }
 
                     sharedChapterItems(
@@ -870,13 +875,17 @@ fun MangaScreenLargeImpl(
                                 val missingChaptersCount = remember(chapters) {
                                     chapters.map { it.chapter.chapterNumber }.missingChaptersCount()
                                 }
-                                ItemHeader(
-                                    enabled = !isAnySelected,
-                                    itemCount = chapters.size,
-                                    missingItemsCount = missingChaptersCount,
-                                    onClick = onFilterButtonClicked,
-                                    isManga = true,
-                                )
+                                if (state.chapters.isEmpty() && state.isRefreshingData) {
+                                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                                } else {
+                                    ItemHeader(
+                                        enabled = !isAnySelected,
+                                        itemCount = chapters.size,
+                                        missingItemsCount = missingChaptersCount,
+                                        onClick = onFilterButtonClicked,
+                                        isManga = true,
+                                    )
+                                }
                             }
 
                             sharedChapterItems(
