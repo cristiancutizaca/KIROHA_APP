@@ -1,6 +1,8 @@
 package eu.kanade.tachiyomi.ui.entries.manga
 
 import android.content.Context
+import android.os.SystemClock
+import android.util.LruCache
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
@@ -65,6 +67,7 @@ import eu.kanade.tachiyomi.util.system.toast
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.catch
@@ -73,6 +76,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -119,6 +123,7 @@ import tachiyomi.i18n.MR
 import tachiyomi.i18n.aniyomi.AYMR
 import tachiyomi.source.local.entries.manga.LocalMangaSource
 import tachiyomi.source.local.entries.manga.isLocal
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.floor
 import androidx.compose.runtime.State as RuntimeState
 
@@ -226,20 +231,32 @@ class MangaViewModel(
 
     private val relatedMangasMutex = Mutex()
     private var fullRelatedSearchFinished = false
+    private val pendingDownloadIds = ConcurrentHashMap.newKeySet<Long>()
+
+    private data class RelatedCacheKey(val mangaId: Long, val sourceId: Long, val fromSource: Boolean)
+    private data class RelatedCacheEntry(val timestamp: Long, val items: List<RelatedManga>)
+
+    private companion object {
+        // Bound memory usage even when browsing thousands of entries.
+        val relatedCache = LruCache<RelatedCacheKey, RelatedCacheEntry>(64)
+        const val RELATED_CACHE_TTL_MS = 5 * 60 * 1000L
+    }
 
     init {
         viewModelScope.launchIO {
+            // Do not drop the database's first emission before initial state exists.
+            state.filter { it is State.Success }.first()
             combine(
                 getMangaAndChapters.subscribe(mangaId, applyScanlatorFilter = true).distinctUntilChanged(),
                 downloadCache.changes,
-                downloadManager.queueState,
+                downloadManager.queueState
+                    .map { queue -> queue.filter { it.manga.id == mangaId } }
+                    .distinctUntilChanged(),
             ) { mangaAndChapters, _, _ -> mangaAndChapters }
                 .collectLatest { (manga, chapters) ->
+                    val items = chapters.toChapterListItems(manga)
                     updateSuccessState {
-                        it.copy(
-                            manga = manga,
-                            chapters = chapters.toChapterListItems(manga),
-                        )
+                        it.copy(manga = manga, chapters = items)
                     }
                 }
         }
@@ -295,22 +312,20 @@ class MangaViewModel(
             // Start observe tracking since it only needs mangaId
             observeTrackers()
 
-            // Fetch info-chapters when needed
+            // Publish each request as soon as it completes; a slow details request
+            // must not hold back a valid chapter list. Manual refresh retains the
+            // combined source API for extension compatibility.
             if (viewModelScope.isActive) {
-                when {
-                    needRefreshInfo && needRefreshChapter -> fetchMangaAndChaptersFromSource()
-                    needRefreshChapter -> fetchChaptersFromSource()
-                    needRefreshInfo -> fetchMangaFromSource()
+                coroutineScope {
+                    if (needRefreshChapter) launch { fetchChaptersFromSource() }
+                    launch {
+                        if (needRefreshInfo) fetchMangaFromSource()
+                        // Suggestions have their own job and cannot delay either request.
+                        viewModelScope.launchIO { fetchRelatedMangasFromSource() }
+                    }
                 }
             }
-
-            // Initial loading finished
             updateSuccessState { it.copy(isRefreshingData = false) }
-
-            // KMK -->
-            // Recommendations run separately from the chapter/detail loading path.
-            viewModelScope.launchIO { fetchRelatedMangasFromSource() }
-            // KMK <--
         }
     }
 
@@ -348,6 +363,17 @@ class MangaViewModel(
             }
             val source = entry.source
             val nativeOnly = isFromSource && !onDemand
+            val cacheKey = RelatedCacheKey(mangaId, source.id, isFromSource)
+            if (!onDemand && sourcePreferences.relatedAnimes.get() && source !is StubMangaSource) {
+                val cached = relatedCache.get(cacheKey)
+                if (cached != null && SystemClock.elapsedRealtime() - cached.timestamp < RELATED_CACHE_TTL_MS) {
+                    updateSuccessState {
+                        it.copy(relatedMangaCollection = cached.items, isRelatedMangasFetched = true)
+                    }
+                    onFinish?.invoke()
+                    return@withLock
+                }
+            }
             setRelatedMangasFetchedStatus(false)
 
             fun exceptionHandler(error: Throwable) {
@@ -419,6 +445,12 @@ class MangaViewModel(
             } finally {
                 setRelatedMangasFetchedStatus(true)
                 onFinish?.invoke()
+            }
+            if (!onDemand) {
+                val items = successState?.relatedMangaCollection.orEmpty()
+                if (items.isNotEmpty()) {
+                    relatedCache.put(cacheKey, RelatedCacheEntry(SystemClock.elapsedRealtime(), items))
+                }
             }
         }
     }
@@ -996,13 +1028,27 @@ class MangaViewModel(
         startNow: Boolean,
     ) {
         val successState = successState ?: return
+        if (startNow && chapters.size != 1) return
+        // Reserve IDs before launching: repeated taps must not start duplicate SAF scans.
+        val accepted = chapters.filter { pendingDownloadIds.add(it.id) }
+        if (accepted.isEmpty()) return
 
         viewModelScope.launchNonCancellable {
-            if (startNow) {
-                val chapterId = chapters.singleOrNull()?.id ?: return@launchNonCancellable
-                downloadManager.startDownloadNow(chapterId)
-            } else {
-                downloadChapters(chapters)
+            try {
+                withUIContext { context.toast(context.stringResource(MR.strings.download_preparing)) }
+                if (startNow) {
+                    downloadManager.startDownloadNow(accepted.single().id)
+                } else {
+                    downloadChapters(accepted)
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                logcat(LogPriority.ERROR, error)
+                withUIContext { context.toast(context.stringResource(MR.strings.download_queue_error)) }
+                return@launchNonCancellable
+            } finally {
+                accepted.forEach { pendingDownloadIds.remove(it.id) }
             }
 
             if (!isFavorited && !successState.hasPromptedToAddBefore) {
