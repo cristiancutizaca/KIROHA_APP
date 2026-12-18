@@ -336,19 +336,12 @@ class MangaDownloader(
         // quadratic when selecting a long series. Reject queued IDs first so
         // we also avoid needless SAF reads for already-queued chapters.
         val queuedChapterIds = queueState.value.mapTo(hashSetOf()) { it.chapter.id }
-        val chaptersToQueue = chapters.asSequence()
-            .filter { it.id !in queuedChapterIds }
-            // Check disk only for chapters not already in the queue.
-            .filter {
-                provider.findChapterDir(
-                    it.name,
-                    it.scanlator,
-                    it.url,
-                    manga.title,
-                    source,
-                    manga.url,
-                ) == null
-            }
+        val candidates = chapters.filterNot { it.id in queuedChapterIds }
+        // Recheck for chapters completed while the manager was verifying legacy files,
+        // but read the directory once rather than walking the source for every chapter.
+        val downloadedIds = provider.findDownloadedChapterIds(manga, candidates, source)
+        val chaptersToQueue = candidates.asSequence()
+            .filterNot { it.id in downloadedIds }
             // Add chapters to queue from the start.
             .sortedByDescending { it.sourceOrder }
             .map { MangaDownload(source, manga, it) }

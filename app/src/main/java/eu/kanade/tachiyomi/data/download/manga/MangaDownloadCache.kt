@@ -376,6 +376,41 @@ class MangaDownloadCache(
         return scanned.downloads.files[chapter.url]?.resolve(context)
     }
 
+    /** Verify a download selection with at most one legacy scan for this manga. */
+    internal suspend fun findMissingChapters(manga: Manga, chapters: List<Chapter>, source: MangaSource): List<Chapter> {
+        val current = provider.findDownloadedChapterIds(manga, chapters, source)
+        val remaining = chapters.filterNot { it.id in current }
+        if (remaining.isEmpty() || manga.url.isBlank() || manga.isLocal()) return remaining
+
+        val key = LegacyMangaKey(manga)
+        val cached = legacyDownloads[key]?.takeIf { it.title == manga.title && it.originalTitle == manga.ogTitle }
+        fun isVerified(downloads: CachedLegacyManga?, chapter: Chapter): Boolean =
+            downloads?.downloads?.files?.get(chapter.url)?.resolve(context)?.exists() == true
+
+        val unresolved = remaining.filter { chapter ->
+            !isVerified(cached, chapter) &&
+                (cached == null || chapter.url !in cached.downloads.chapterUrls || chapter.url in cached.downloads.files)
+        }
+        val verified = if (unresolved.isEmpty()) cached else {
+            val generation = legacyGeneration.get()
+            val scanned = try {
+                scanLegacyManga(manga, source, requestedChapters = remaining)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                logcat(LogPriority.WARN, error) { "Could not verify batch of older downloads" }
+                // Fail closed instead of downloading a possibly existing file again.
+                throw error
+            }
+            if (!cacheLegacyResult(key, scanned, generation)) {
+                // Storage changed during validation. Recheck rather than enqueue stale work.
+                return remaining.filter { resolveChapterFile(manga, it, source) == null }
+            }
+            scanned
+        }
+        return remaining.filterNot { isVerified(verified, it) }
+    }
+
     @Synchronized
     private fun cacheLegacyResult(key: LegacyMangaKey, result: CachedLegacyManga, generation: Long): Boolean {
         if (generation != legacyGeneration.get()) return false
@@ -387,11 +422,12 @@ class MangaDownloadCache(
         manga: Manga,
         source: MangaSource,
         openedChapter: Chapter? = null,
+        requestedChapters: List<Chapter> = listOfNotNull(openedChapter),
     ): CachedLegacyManga = legacyScanPermit.withPermit {
         val root = storageManager.getDownloadsDirectory()
         val folders = root?.let { provider.findLegacyMangaFolders(it, manga, source) }.orEmpty()
         if (root == null || folders.isEmpty()) {
-            val checked = setOfNotNull(openedChapter?.url)
+            val checked = requestedChapters.mapTo(hashSetOf()) { it.url }
             return@withPermit CachedLegacyManga(
                 manga.title,
                 manga.ogTitle,
@@ -400,11 +436,7 @@ class MangaDownloadCache(
         }
 
         val knownChapters = chapterRepository.getChapterByMangaId(manga.id)
-        val chapters = if (openedChapter == null || knownChapters.any { it.url == openedChapter.url }) {
-            knownChapters
-        } else {
-            knownChapters + openedChapter
-        }
+        val chapters = (knownChapters + requestedChapters).distinctBy { it.url }
         val ownership = if (manga.favorite || chapters.size == 1) {
             val names = legacyTitles(manga)
             val key = LegacyMangaKey(manga)

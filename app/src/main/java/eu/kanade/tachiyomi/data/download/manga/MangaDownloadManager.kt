@@ -163,7 +163,8 @@ class MangaDownloadManager(
             // Skip queued IDs before legacy/SAF resolution, not only inside queueChapters.
             // Repeated taps and large chapter selections must not rescan queued files.
             val queuedIds = queueState.value.mapTo(hashSetOf()) { it.chapter.id }
-            val missing = chapters.filter { it.id !in queuedIds && cache.resolveChapterFile(manga, it, source) == null }
+            val candidates = chapters.filterNot { it.id in queuedIds }.distinctBy { it.id }
+            val missing = cache.findMissingChapters(manga, candidates, source)
             downloader.queueChapters(manga, missing, autoStart)
         }
     }
