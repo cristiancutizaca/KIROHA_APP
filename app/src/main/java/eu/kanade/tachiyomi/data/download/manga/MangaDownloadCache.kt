@@ -399,8 +399,9 @@ class MangaDownloadCache(
                 throw cancelled
             } catch (error: Exception) {
                 logcat(LogPriority.WARN, error) { "Could not verify batch of older downloads" }
-                // Fail closed instead of downloading a possibly existing file again.
-                throw error
+                // Keep the existing individual resolver as a compatibility fallback.
+                // A failed batch must not escape into the UI's download coroutine.
+                return remaining.filter { resolveChapterFile(manga, it, source) == null }
             }
             if (!cacheLegacyResult(key, scanned, generation)) {
                 // Storage changed during validation. Recheck rather than enqueue stale work.
@@ -436,7 +437,8 @@ class MangaDownloadCache(
         }
 
         val knownChapters = chapterRepository.getChapterByMangaId(manga.id)
-        val chapters = (knownChapters + requestedChapters).distinctBy { it.url }
+        val knownUrls = knownChapters.mapTo(hashSetOf()) { it.url }
+        val chapters = knownChapters + requestedChapters.filter { knownUrls.add(it.url) }
         val ownership = if (manga.favorite || chapters.size == 1) {
             val names = legacyTitles(manga)
             val key = LegacyMangaKey(manga)
