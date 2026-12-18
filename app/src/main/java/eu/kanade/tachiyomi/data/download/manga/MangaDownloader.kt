@@ -61,7 +61,6 @@ import okio.Throttler
 import okio.buffer
 import tachiyomi.core.common.i18n.stringResource
 import tachiyomi.core.common.util.lang.launchIO
-import tachiyomi.core.common.util.lang.withIOContext
 import tachiyomi.core.common.util.system.ImageUtil
 import tachiyomi.core.common.util.system.logcat
 import tachiyomi.core.metadata.comicinfo.COMIC_INFO_FILE
@@ -75,7 +74,6 @@ import tachiyomi.domain.track.manga.interactor.GetMangaTracks
 import tachiyomi.i18n.MR
 import tachiyomi.i18n.aniyomi.AYMR
 import java.io.File
-import java.util.Locale
 import kotlin.time.Duration.Companion.seconds
 
 /**
@@ -332,23 +330,12 @@ class MangaDownloader(
         if (chapters.isEmpty()) return
 
         val source = sourceManager.get(manga.source) as? HttpSource ?: return
-        // Reading queueState and scanning the whole queue for every chapter is
-        // quadratic when selecting a long series. Reject queued IDs first so
-        // we also avoid needless SAF reads for already-queued chapters.
+        // MangaDownloadManager has already resolved current and legacy files.
+        // Repeating the same filesystem lookup under this monitor stalls all enqueues.
+        // downloadChapter checks the committed target again before doing network work.
         val queuedChapterIds = queueState.value.mapTo(hashSetOf()) { it.chapter.id }
         val chaptersToQueue = chapters.asSequence()
-            .filter { it.id !in queuedChapterIds }
-            // Check disk only for chapters not already in the queue.
-            .filter {
-                provider.findChapterDir(
-                    it.name,
-                    it.scanlator,
-                    it.url,
-                    manga.title,
-                    source,
-                    manga.url,
-                ) == null
-            }
+            .filter { queuedChapterIds.add(it.id) }
             // Add chapters to queue from the start.
             .sortedByDescending { it.sourceOrder }
             .map { MangaDownload(source, manga, it) }
@@ -466,20 +453,20 @@ class MangaDownloader(
             // A few chapters can fetch many pages concurrently; throttle per chapter
             // when the OS reports a hot device instead of multiplying socket load.
             var lastNotificationAt = 0L
+            val digits = pageList.size.toString().length.coerceAtLeast(3)
             pageList.asFlow()
                 .flatMapMerge(concurrency = thermalPageLimit()) { page ->
                     flow {
                         pagePermits.withPermit {
                             // Keep completed images offline: do not call the extension
                             // for image URLs that already exist in the restored temp folder.
-                            val digits = pageList.size.toString().length.coerceAtLeast(3)
-                            val prefix = "%0${digits}d".format(Locale.ENGLISH, page.number)
-                            val alreadySaved = findSavedPage(existingImages[prefix].orEmpty(), prefix) != null
-                            if (!alreadySaved) {
+                            val prefix = page.number.toString().padStart(digits, '0')
+                            val savedPage = findSavedPage(existingImages[prefix].orEmpty(), prefix)
+                            if (savedPage == null) {
                                 page.progress = 0
                                 page.status = Page.State.QUEUE
                             }
-                            if (!alreadySaved && page.imageUrl.isNullOrEmpty()) {
+                            if (savedPage == null && page.imageUrl.isNullOrEmpty()) {
                                 page.status = Page.State.LOAD_PAGE
                                 try {
                                     page.imageUrl = withTimeoutOrNull(SOURCE_METADATA_TIMEOUT_MS) {
@@ -491,7 +478,7 @@ class MangaDownloader(
                                 }
                             }
 
-                            withIOContext { getOrDownloadImage(page, download, tmpDir, dataSaver, existingImages) }
+                            getOrDownloadImage(page, download, tmpDir, dataSaver, existingImages, prefix, savedPage)
                         }
                         emit(page)
                     }.flowOn(Dispatchers.IO)
@@ -552,12 +539,9 @@ class MangaDownloader(
         tmpDir: UniFile,
         dataSaver: DataSaver,
         existingImages: Map<String, List<UniFile>>,
+        filename: String,
+        imageFile: UniFile?,
     ) {
-        val digitCount = (download.pages?.size ?: 0).toString().length.coerceAtLeast(3)
-        val filename = "%0${digitCount}d".format(Locale.ENGLISH, page.number)
-
-        // An indexed lookup avoids scanning the SAF folder again for each page.
-        val imageFile = findSavedPage(existingImages[filename].orEmpty(), filename)
 
         // A saved page is valid without a freshly fetched image URL. Only pages
         // that are still missing require the source to provide one.
@@ -727,7 +711,7 @@ class MangaDownloader(
         // Count logical source pages, not files: tall images may produce many
         // parts and SAF may retain unrelated metadata or temporary entries.
         return pages.all { page ->
-            val prefix = "%0${digits}d".format(Locale.ENGLISH, page.number)
+            val prefix = page.number.toString().padStart(digits, '0')
             findSavedPage(files[prefix].orEmpty(), prefix) != null
         }
     }
@@ -915,7 +899,7 @@ class MangaDownloader(
     private fun thermalPageLimit(): Int = when (thermalChapterLimit()) {
         1 -> 1
         2 -> 2
-        else -> 3
+        else -> 4
     }
 
     companion object {
