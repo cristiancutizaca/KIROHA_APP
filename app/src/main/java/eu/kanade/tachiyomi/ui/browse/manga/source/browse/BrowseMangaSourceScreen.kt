@@ -399,8 +399,7 @@ data class BrowseMangaSourceScreen(
                         CategoriesTab.showMangaCategory()
                     },
                     onConfirm = { include, _ ->
-                        viewModel.changeMangaFavorite(dialog.manga)
-                        viewModel.moveMangaToCategories(dialog.manga, include)
+                        viewModel.addFavoriteWithCategories(dialog.manga, include)
                     },
                 )
             }

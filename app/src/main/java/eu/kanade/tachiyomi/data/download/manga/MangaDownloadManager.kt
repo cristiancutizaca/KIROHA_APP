@@ -13,6 +13,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.asFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flatMapLatest
@@ -393,7 +394,9 @@ class MangaDownloadManager(
         }
     }
 
-    fun statusFlow(): Flow<MangaDownload> = queueState
+    fun statusFlow(mangaId: Long? = null): Flow<MangaDownload> = queueState
+        .map { downloads -> if (mangaId == null) downloads else downloads.filter { it.manga.id == mangaId } }
+        .distinctUntilChanged()
         .flatMapLatest { downloads ->
             downloads
                 .map { download ->
@@ -403,11 +406,15 @@ class MangaDownloadManager(
         }
         .onStart {
             emitAll(
-                queueState.value.filter { download -> download.status == MangaDownload.State.DOWNLOADING }.asFlow(),
+                queueState.value.filter { download ->
+                    download.status == MangaDownload.State.DOWNLOADING && (mangaId == null || download.manga.id == mangaId)
+                }.asFlow(),
             )
         }
 
-    fun progressFlow(): Flow<MangaDownload> = queueState
+    fun progressFlow(mangaId: Long? = null): Flow<MangaDownload> = queueState
+        .map { downloads -> if (mangaId == null) downloads else downloads.filter { it.manga.id == mangaId } }
+        .distinctUntilChanged()
         .flatMapLatest { downloads ->
             downloads
                 .map { download ->
@@ -417,7 +424,9 @@ class MangaDownloadManager(
         }
         .onStart {
             emitAll(
-                queueState.value.filter { download -> download.status == MangaDownload.State.DOWNLOADING }
+                queueState.value.filter { download ->
+                    download.status == MangaDownload.State.DOWNLOADING && (mangaId == null || download.manga.id == mangaId)
+                }
                     .asFlow(),
             )
         }

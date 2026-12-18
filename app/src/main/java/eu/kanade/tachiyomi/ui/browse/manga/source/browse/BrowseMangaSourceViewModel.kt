@@ -32,22 +32,21 @@ import eu.kanade.tachiyomi.ui.browse.BrowseSourceSessionStore
 import eu.kanade.tachiyomi.source.CatalogueSource
 import eu.kanade.tachiyomi.source.model.FilterList
 import eu.kanade.tachiyomi.util.removeCovers
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.filterNotNull
-import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.onCompletion
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import tachiyomi.core.common.preference.CheckboxState
 import tachiyomi.core.common.preference.mapAsCheckboxState
 import tachiyomi.core.common.util.lang.launchIO
@@ -144,29 +143,26 @@ class BrowseMangaSourceViewModel(
     val mangaPagerFlow = state.map { it.listing to it.searchGeneration }
         .distinctUntilChanged()
         .flatMapLatest { (listing, _) ->
-            // Each new search owns its row subscriptions. The previous version
-            // launched one stateIn job per item directly in viewModelScope, so
-            // repeated searches retained thousands of idle jobs until exit.
-            val listingScope = CoroutineScope(
-                viewModelScope.coroutineContext + SupervisorJob(viewModelScope.coroutineContext[Job]),
-            )
-            // Match Mihon's paging configuration; let the extension determine page size.
+            // Keep only a cold database flow per result; Compose collects it while
+            // the row is visible. No sharing coroutine survives for off-screen rows.
+            // This forward-only extension pager must retain page order and history.
             Pager(PagingConfig(pageSize = 25)) {
                 getRemoteManga.subscribe(sourceId, listing.query ?: "", listing.filters)
             }.flow.map { pagingData ->
                 pagingData.map {
-                    networkToLocalManga.await(it.toDomainManga(sourceId))
-                        .let { localManga ->
-                            getManga.subscribe(localManga.url, localManga.source)
-                                .filterNotNull()
-                                // Do not permanently collect a StateFlow for every browsed item.
-                                .stateIn(listingScope, SharingStarted.WhileSubscribed(5_000), localManga)
-                        }
+                    val localManga = networkToLocalManga.await(it.toDomainManga(sourceId))
+                    BrowseMangaRow(
+                        initial = localManga,
+                        updates = getManga.subscribe(localManga.url, localManga.source)
+                            .filterNotNull()
+                            .distinctUntilChanged()
+                            .catch { error ->
+                                android.util.Log.w("KirohaBrowse", "Row observation failed", error)
+                            },
+                    )
                 }
-                    // A deliberate search must show matching library titles as well.
-                    // Keep the hide-favorites preference for catalogue browsing only.
-                    .filter { listing is Listing.Search || !hideInLibraryItems || !it.value.favorite }
-            }.onCompletion { listingScope.cancel() }
+                    .filter { listing is Listing.Search || !hideInLibraryItems || !it.initial.favorite }
+            }
         }
         // Cache only the active listing generation; previously each new listing
         // created an independently cached flow retained for the ViewModel lifetime.
@@ -314,35 +310,70 @@ class BrowseMangaSourceViewModel(
         .map { all -> all.filterNot { it.isSystemCategory } }
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
-    private suspend fun updateMangaFavorite(manga: Manga) {
-        var new = manga.copy(
-            favorite = !manga.favorite,
-            dateAdded = if (manga.favorite) 0 else Clock.System.now().toEpochMilliseconds(),
+    private val favoriteMutex = Mutex()
+    private val trackerPermits = Semaphore(2)
+
+    // Called under favoriteMutex; reread state instead of toggling a stale row.
+    private suspend fun updateMangaFavorite(manga: Manga, favorite: Boolean): Manga? {
+        val current = getManga.await(manga.id) ?: return null
+        if (current.favorite == favorite) return null
+        var new = current.copy(
+            favorite = favorite,
+            dateAdded = if (favorite) Clock.System.now().toEpochMilliseconds() else 0,
         )
         if (!new.favorite) {
             new = new.removeCovers(coverCache)
         } else {
-            setMangaDefaultChapterFlags.await(manga)
+            setMangaDefaultChapterFlags.await(current)
         }
         // Persist library membership before optional tracker/network integration.
         updateManga.await(new.toMangaUpdate())
-        if (new.favorite) {
+        return new.takeIf { it.favorite }
+    }
+
+    private suspend fun bindOptionalTrackers(manga: Manga?) {
+        if (manga == null) return
+        try {
+            trackerPermits.withPermit {
+                if (getManga.await(manga.id)?.favorite == true) {
+                    addTracks.bindEnhancedTrackers(manga, source)
+                }
+            }
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            android.util.Log.w("KirohaFavorites", "Optional tracker binding failed", error)
+        }
+    }
+
+    private fun mutateFavorite(action: suspend () -> Manga?) {
+        viewModelScope.launchIO {
             try {
-                addTracks.bindEnhancedTrackers(manga, source)
+                val added = favoriteMutex.withLock { action() }
+                bindOptionalTrackers(added)
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                android.util.Log.w("KirohaFavorites", "Optional tracker binding failed", error)
+                android.util.Log.e("KirohaFavorites", "Favorite update failed", error)
             }
         }
     }
 
     fun changeMangaFavorite(manga: Manga) {
-        viewModelScope.launchIO { updateMangaFavorite(manga) }
+        mutateFavorite { updateMangaFavorite(manga, !manga.favorite) }
+    }
+
+    fun addFavoriteWithCategories(manga: Manga, categoryIds: List<Long>) {
+        mutateFavorite {
+            if (getManga.await(manga.id)?.favorite != false) return@mutateFavorite null
+            setMangaCategories.await(mangaId = manga.id, categoryIds = categoryIds)
+            updateMangaFavorite(manga, true)
+        }
     }
 
     fun addFavorite(manga: Manga) {
-        viewModelScope.launchIO {
+        mutateFavorite {
+            if (getManga.await(manga.id)?.favorite != false) return@mutateFavorite null
             val categories = getCategories()
             val defaultCategoryId = libraryPreferences.defaultCategory.get()
             val selected = categories.find { it.id == defaultCategoryId.toLong() }
@@ -354,7 +385,7 @@ class BrowseMangaSourceViewModel(
                         mangaId = manga.id,
                         categoryIds = selected?.let { listOf(it.id) }.orEmpty(),
                     )
-                    updateMangaFavorite(manga)
+                    updateMangaFavorite(manga, true)
                 }
                 else -> {
                     val preselectedIds = getCategories.await(manga.id).map { it.id }
@@ -364,6 +395,7 @@ class BrowseMangaSourceViewModel(
                             categories.mapAsCheckboxState { it.id in preselectedIds },
                         ),
                     )
+                    null
                 }
             }
         }
@@ -445,3 +477,6 @@ class BrowseMangaSourceViewModel(
         val isUserQuery get() = listing is Listing.Search && !listing.query.isNullOrEmpty()
     }
 }
+
+/** A paged row holds data and a cold flow, not a ViewModel-owned coroutine. */
+data class BrowseMangaRow(val initial: Manga, val updates: Flow<Manga>)

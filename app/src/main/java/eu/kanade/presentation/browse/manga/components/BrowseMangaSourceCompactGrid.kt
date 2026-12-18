@@ -18,14 +18,14 @@ import eu.kanade.presentation.browse.BrowseSourceRetryItem
 import eu.kanade.presentation.browse.InLibraryBadge
 import eu.kanade.presentation.library.components.CommonEntryItemDefaults
 import eu.kanade.presentation.library.components.EntryCompactGridItem
-import kotlinx.coroutines.flow.StateFlow
+import eu.kanade.tachiyomi.ui.browse.manga.source.browse.BrowseMangaRow
 import tachiyomi.domain.entries.manga.model.Manga
 import tachiyomi.domain.entries.manga.model.MangaCover
 import tachiyomi.presentation.core.util.plus
 
 @Composable
 fun BrowseMangaSourceCompactGrid(
-    mangaList: LazyPagingItems<StateFlow<Manga>>,
+    mangaList: LazyPagingItems<BrowseMangaRow>,
     columns: GridCells,
     contentPadding: PaddingValues,
     gridState: LazyGridState = rememberLazyGridState(),
@@ -52,7 +52,7 @@ fun BrowseMangaSourceCompactGrid(
         items(
             count = snapshotCount,
             key = { index ->
-                keySnapshot.getOrNull(index)?.value?.let { "${it.source}:${it.url}" }
+                keySnapshot.getOrNull(index)?.initial?.let { "${it.source}:${it.url}:$index" }
                     ?: "manga-placeholder-$index"
             },
         ) { index ->
@@ -60,7 +60,8 @@ fun BrowseMangaSourceCompactGrid(
             // Never index the next search's shorter list with an old layout position.
             val currentCount = mangaList.itemCount
             if (index !in 0 until currentCount) return@items
-            val manga by mangaList[index]?.collectAsState() ?: return@items
+            val row = mangaList[index] ?: return@items
+            val manga by row.updates.collectAsState(initial = row.initial)
             BrowseMangaSourceCompactGridItem(
                 manga = manga,
                 onClick = { onMangaClick(manga) },

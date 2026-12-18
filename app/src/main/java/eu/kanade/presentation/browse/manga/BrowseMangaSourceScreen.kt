@@ -26,7 +26,7 @@ import eu.kanade.presentation.browse.manga.components.BrowseMangaSourceList
 import eu.kanade.presentation.components.AppBar
 import eu.kanade.presentation.util.formattedMessage
 import eu.kanade.tachiyomi.source.MangaSource
-import kotlinx.coroutines.flow.StateFlow
+import eu.kanade.tachiyomi.ui.browse.manga.source.browse.BrowseMangaRow
 import tachiyomi.core.common.i18n.stringResource
 import tachiyomi.domain.entries.manga.model.Manga
 import tachiyomi.domain.library.model.LibraryDisplayMode
@@ -42,7 +42,7 @@ import tachiyomi.source.local.entries.manga.LocalMangaSource
 @Composable
 fun BrowseSourceContent(
     source: MangaSource?,
-    mangaList: LazyPagingItems<StateFlow<Manga>>,
+    mangaList: LazyPagingItems<BrowseMangaRow>,
     columns: GridCells,
     entries: Int = 0,
     topBarHeight: Int = 0,
