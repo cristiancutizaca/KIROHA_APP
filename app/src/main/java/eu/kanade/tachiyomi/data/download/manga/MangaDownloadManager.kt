@@ -11,12 +11,15 @@ import eu.kanade.tachiyomi.source.model.Page
 import eu.kanade.tachiyomi.source.online.HttpSource
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.asFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.flow.onStart
@@ -413,22 +416,20 @@ class MangaDownloadManager(
             )
         }
 
-    fun progressFlow(mangaId: Long? = null): Flow<MangaDownload> = queueState
-        .map { downloads -> if (mangaId == null) downloads else downloads.filter { it.manga.id == mangaId } }
-        .distinctUntilChanged()
-        .flatMapLatest { downloads ->
-            downloads
-                .map { download ->
-                    download.progressFlow.drop(1).map { download }
-                }
-                .merge()
+    // One sampler per observing screen, not one perpetual polling job per queued chapter.
+    // Status changes are delivered separately by statusFlow.
+    fun progressFlow(mangaId: Long? = null): Flow<MangaDownload> = flow {
+        val previous = mutableMapOf<Long, Triple<Int, Int, Int>>()
+        while (true) {
+            val active = queueState.value.filter {
+                it.status == MangaDownload.State.DOWNLOADING && (mangaId == null || it.manga.id == mangaId)
+            }
+            previous.keys.retainAll(active.mapTo(hashSetOf()) { it.chapter.id })
+            for (download in active) {
+                val snapshot = Triple(download.totalProgress, download.downloadedImages, download.pages?.size ?: 0)
+                if (previous.put(download.chapter.id, snapshot) != snapshot) emit(download)
+            }
+            delay(if (active.isEmpty()) 1000L else 500L)
         }
-        .onStart {
-            emitAll(
-                queueState.value.filter { download ->
-                    download.status == MangaDownload.State.DOWNLOADING && (mangaId == null || download.manga.id == mangaId)
-                }
-                    .asFlow(),
-            )
-        }
+    }.flowOn(Dispatchers.Default)
 }

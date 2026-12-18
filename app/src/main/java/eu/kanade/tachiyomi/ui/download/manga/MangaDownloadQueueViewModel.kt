@@ -12,20 +12,11 @@ import eu.kanade.tachiyomi.R
 import eu.kanade.tachiyomi.data.download.manga.MangaDownloadManager
 import eu.kanade.tachiyomi.data.download.manga.model.MangaDownload
 import eu.kanade.tachiyomi.databinding.DownloadListBinding
-import eu.kanade.tachiyomi.source.model.Page
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.WhileSubscribed
-import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.debounce
-import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
-import kotlinx.coroutines.launch
-import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
 @Inject
@@ -53,11 +44,6 @@ class MangaDownloadQueueViewModel(
      * Adapter containing the active downloads.
      */
     var adapter: MangaDownloadAdapter? = null
-
-    /**
-     * Map of jobs for active downloads.
-     */
-    private val progressJobs = mutableMapOf<MangaDownload, Job>()
 
     val listener = object : MangaDownloadAdapter.DownloadItemListener {
         /**
@@ -135,10 +121,6 @@ class MangaDownloadQueueViewModel(
     }
 
     override fun onCleared() {
-        for (job in progressJobs.values) {
-            job.cancel()
-        }
-        progressJobs.clear()
         adapter = null
     }
 
@@ -194,24 +176,19 @@ class MangaDownloadQueueViewModel(
     fun onStatusChange(download: MangaDownload) {
         when (download.status) {
             MangaDownload.State.DOWNLOADING -> {
-                launchProgressJob(download)
-                // Initial update of the downloaded pages
+                // The manager's active-only sampler handles both progress fields.
                 onUpdateDownloadedPages(download)
             }
 
             MangaDownload.State.DOWNLOADED -> {
-                cancelProgressJob(download)
-                onUpdateProgress(download)
                 onUpdateDownloadedPages(download)
             }
 
-            MangaDownload.State.ERROR -> cancelProgressJob(download)
+            MangaDownload.State.ERROR -> onUpdateDownloadedPages(download)
 
             MangaDownload.State.QUEUE -> {
-                // A manual pause must immediately update the visible progress
-                // and release subscriptions to the inactive job.
-                cancelProgressJob(download)
-                onUpdateProgress(download)
+                // A manual pause must immediately update the visible progress.
+                onUpdateDownloadedPages(download)
             }
 
             else -> {
@@ -221,56 +198,15 @@ class MangaDownloadQueueViewModel(
     }
 
     /**
-     * Observe the progress of a download and notify the view.
-     *
-     * @param download the download to observe its progress.
-     */
-    private fun launchProgressJob(download: MangaDownload) {
-        val job = viewModelScope.launch {
-            while (download.pages == null) {
-                delay(50.milliseconds)
-            }
-
-            val progressFlows = download.pages!!.map(Page::progressFlow)
-            combine(progressFlows, Array<Int>::sum)
-                .distinctUntilChanged()
-                .debounce(50.milliseconds)
-                .collectLatest {
-                    onUpdateProgress(download)
-                }
-        }
-
-        // Avoid leaking jobs
-        progressJobs.remove(download)?.cancel()
-
-        progressJobs[download] = job
-    }
-
-    /**
-     * Unsubscribes the given download from the progress subscriptions.
-     *
-     * @param download the download to unsubscribe.
-     */
-    private fun cancelProgressJob(download: MangaDownload) {
-        progressJobs.remove(download)?.cancel()
-    }
-
-    /**
-     * Called when the progress of a download changes.
-     *
-     * @param download the download whose progress has changed.
-     */
-    private fun onUpdateProgress(download: MangaDownload) {
-        getHolder(download)?.notifyProgress()
-    }
-
-    /**
      * Called when a page of a download is downloaded.
      *
      * @param download the download whose page has been downloaded.
      */
     fun onUpdateDownloadedPages(download: MangaDownload) {
-        getHolder(download)?.notifyDownloadedPages()
+        getHolder(download)?.let { holder ->
+            holder.notifyProgress()
+            holder.notifyDownloadedPages()
+        }
     }
 
     /**
