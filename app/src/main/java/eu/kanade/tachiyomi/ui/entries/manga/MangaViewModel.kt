@@ -73,6 +73,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -232,7 +233,7 @@ class MangaViewModel(
             combine(
                 getMangaAndChapters.subscribe(mangaId, applyScanlatorFilter = true).distinctUntilChanged(),
                 downloadCache.changes,
-                downloadManager.queueState,
+                downloadManager.queueState.map { queue -> queue.filter { it.manga.id == mangaId } }.distinctUntilChanged(),
             ) { mangaAndChapters, _, _ -> mangaAndChapters }
                 .collectLatest { (manga, chapters) ->
                     updateSuccessState {
@@ -787,8 +788,7 @@ class MangaViewModel(
 
     private fun observeDownloads() {
         viewModelScope.launchIO {
-            downloadManager.statusFlow()
-                .filter { it.manga.id == successState?.manga?.id }
+            downloadManager.statusFlow(mangaId)
                 .catch { error -> logcat(LogPriority.ERROR, error) }
                 .collect {
                     withUIContext {
@@ -798,8 +798,7 @@ class MangaViewModel(
         }
 
         viewModelScope.launchIO {
-            downloadManager.progressFlow()
-                .filter { it.manga.id == successState?.manga?.id }
+            downloadManager.progressFlow(mangaId)
                 .catch { error -> logcat(LogPriority.ERROR, error) }
                 .collect {
                     withUIContext {
@@ -838,12 +837,14 @@ class MangaViewModel(
         val queuedByChapterId = if (isLocal) {
             emptyMap()
         } else {
-            downloadManager.queueState.value.associateBy { it.chapter.id }
+            downloadManager.queueState.value.asSequence().filter { it.manga.id == manga.id }.associateBy { it.chapter.id }
         }
         return map { chapter ->
             val activeDownload = queuedByChapterId[chapter.id]
             val downloaded = if (isLocal) {
                 true
+            } else if (activeDownload != null) {
+                false
             } else {
                 downloadManager.isChapterDownloaded(
                     chapter.name,

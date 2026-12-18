@@ -121,6 +121,19 @@ class MangaDownloadProvider(
             .firstNotNullOfOrNull(mangaDir::findFile)
     }
 
+    /** Resolve a batch from a single directory snapshot instead of repeated SAF lookups. */
+    internal fun findDownloadedChapterIds(manga: Manga, chapters: List<Chapter>, source: MangaSource): Set<Long> {
+        if (chapters.isEmpty()) return emptySet()
+        val dir = findMangaDir(manga.title, source, manga.url) ?: return emptySet()
+        val names = dir.listFiles()?.mapNotNullTo(hashSetOf()) { it.name }
+        return chapters.mapNotNullTo(hashSetOf()) { chapter ->
+            val candidates = getValidChapterDirNames(chapter.name, chapter.scanlator, chapter.url)
+            val found = if (names == null) candidates.any { dir.findFile(it) != null }
+            else candidates.any { it in names }
+            chapter.id.takeIf { found }
+        }
+    }
+
     fun isLegacyMangaTitleKnownAbsent(mangaTitle: String, sourceId: Long): Boolean {
         val folders = legacyFolderIndex.bySource[sourceId] ?: return false
         return legacyTitleNames(mangaTitle).none { it in folders.galleries }

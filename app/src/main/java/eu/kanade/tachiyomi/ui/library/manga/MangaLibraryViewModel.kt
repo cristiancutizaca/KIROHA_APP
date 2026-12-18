@@ -477,6 +477,7 @@ class MangaLibraryViewModel(
         var countRevision = -1L
 
         val libraryRows = getLibraryManga.subscribe()
+            .distinctUntilChanged()
             .flowOn(Dispatchers.IO)
             .shareIn(viewModelScope, SharingStarted.Lazily, replay = 1)
         val downloadRevisions = downloadCache.changes.runningFold(0L) { revision, _ -> revision + 1 }
@@ -486,6 +487,8 @@ class MangaLibraryViewModel(
         // first library render wait for it; publish verified counters as they arrive.
         viewModelScope.launchIO {
             combine(libraryRows, downloadRevisions) { rows, _ -> rows }
+                // Coalesce consecutive favorites and download index notifications.
+                .debounce(350L)
                 .collect { rows -> checkingLegacyDownloads.value = downloadCache.checkLegacyDownloads(rows) }
         }
 
