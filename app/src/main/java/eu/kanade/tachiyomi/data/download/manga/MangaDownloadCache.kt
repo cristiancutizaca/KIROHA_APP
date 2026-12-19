@@ -424,34 +424,37 @@ class MangaDownloadCache(
         source: MangaSource,
         openedChapter: Chapter? = null,
         requestedChapters: List<Chapter> = listOfNotNull(openedChapter),
-    ): CachedLegacyManga = legacyScanPermit.withPermit {
+    ): CachedLegacyManga {
+        // A manga with no legacy folder should not wait behind a large library scan.
         val root = storageManager.getDownloadsDirectory()
         val folders = root?.let { provider.findLegacyMangaFolders(it, manga, source) }.orEmpty()
         if (root == null || folders.isEmpty()) {
             val checked = requestedChapters.mapTo(hashSetOf()) { it.url }
-            return@withPermit CachedLegacyManga(
+            return CachedLegacyManga(
                 manga.title,
                 manga.ogTitle,
                 LegacyMangaDownloads(checked, emptyMap(), 0),
             )
         }
 
-        val knownChapters = chapterRepository.getChapterByMangaId(manga.id)
-        val knownUrls = knownChapters.mapTo(hashSetOf()) { it.url }
-        val chapters = knownChapters + requestedChapters.filter { knownUrls.add(it.url) }
-        val ownership = if (manga.favorite || chapters.size == 1) {
-            val names = legacyTitles(manga)
-            val key = LegacyMangaKey(manga)
-            val otherOwners = mangaRepository.getMangaFavorites().asSequence()
-                .filter { LegacyMangaKey(it) != key && !it.isLocal() }
-                .filter { legacyTitles(it).any(names::contains) }
-                .flatMap { provider.findLegacyMangaFolders(root, it, sourceManager.getOrStub(it.source)) }
-                .mapTo(hashSetOf()) { it.uri }
-            folders.mapNotNullTo(hashSetOf()) { it.uri.takeUnless(otherOwners::contains) }
-        } else {
-            emptySet()
+        return legacyScanPermit.withPermit {
+            val knownChapters = chapterRepository.getChapterByMangaId(manga.id)
+            val knownUrls = knownChapters.mapTo(hashSetOf()) { it.url }
+            val chapters = knownChapters + requestedChapters.filter { knownUrls.add(it.url) }
+            val ownership = if (manga.favorite || chapters.size == 1) {
+                val names = legacyTitles(manga)
+                val key = LegacyMangaKey(manga)
+                val otherOwners = mangaRepository.getMangaFavorites().asSequence()
+                    .filter { LegacyMangaKey(it) != key && !it.isLocal() }
+                    .filter { legacyTitles(it).any(names::contains) }
+                    .flatMap { provider.findLegacyMangaFolders(root, it, sourceManager.getOrStub(it.source)) }
+                    .mapTo(hashSetOf()) { it.uri }
+                folders.mapNotNullTo(hashSetOf()) { it.uri.takeUnless(otherOwners::contains) }
+            } else {
+                emptySet()
+            }
+            CachedLegacyManga(manga.title, manga.ogTitle, legacyScanner.scan(manga, source, chapters, folders, ownership))
         }
-        CachedLegacyManga(manga.title, manga.ogTitle, legacyScanner.scan(manga, source, chapters, folders, ownership))
     }
 
     private fun legacyTitles(manga: Manga): Set<String> =

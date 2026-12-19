@@ -266,6 +266,16 @@ class MangaViewModel(
 
         observeDownloads()
 
+        viewModelScope.launch {
+            downloadManager.pendingDownloadIds.collect { ids ->
+                updateSuccessState { current ->
+                    val chapterIds = current.chapters.mapTo(hashSetOf()) { it.id }
+                    val pending = ids.intersect(chapterIds)
+                    if (pending == current.pendingDownloadIds) current else current.copy(pendingDownloadIds = pending)
+                }
+            }
+        }
+
         viewModelScope.launchIO {
             val manga = getMangaAndChapters.awaitManga(mangaId)
             val chapters = getMangaAndChapters.awaitChapters(mangaId, applyScanlatorFilter = true)
@@ -288,6 +298,7 @@ class MangaViewModel(
                     availableScanlators = getAvailableScanlators.await(mangaId),
                     excludedScanlators = getExcludedScanlators.await(mangaId),
                     isRefreshingData = needRefreshInfo || needRefreshChapter,
+                    pendingDownloadIds = downloadManager.pendingDownloadIds.value.intersect(chapters.mapTo(hashSetOf()) { it.id }),
                     dialog = null,
                 )
             }
@@ -1140,9 +1151,7 @@ class MangaViewModel(
         // SAF directory checks and synchronous queue persistence can take seconds.
         // Never do them on the UI thread: the first tap must not freeze or get lost.
         withIOContext {
-            // A newly opened screen can be used before the saved queue is restored.
-            // Wait to avoid racing restoration or treating pending chapters as new.
-            downloadManager.awaitQueueRestoration()
+            // The manager now reserves chapter IDs before waiting for restoration.
             downloadManager.downloadChapters(manga, chapters)
         }
         toggleAllSelection(false)
@@ -1505,6 +1514,7 @@ class MangaViewModel(
             val isRelatedMangasFetched: Boolean? = null,
             val relatedMangaCollection: List<RelatedManga>? = null,
             // KMK <--
+            val pendingDownloadIds: Set<Long> = emptySet(),
         ) : State {
             val processedChapters by lazy {
                 chapters.applyFilters(manga).toList()

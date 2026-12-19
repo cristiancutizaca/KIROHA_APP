@@ -13,6 +13,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.asFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
@@ -60,6 +62,9 @@ class MangaDownloadManager(
 ) {
 
     private val scope = CoroutineScope(Dispatchers.IO)
+    private val enqueueLock = Any()
+    private val _pendingDownloadIds = MutableStateFlow<Set<Long>>(emptySet())
+    val pendingDownloadIds = _pendingDownloadIds.asStateFlow()
 
     val isRunning: Boolean
         get() = downloader.isRunning
@@ -162,13 +167,31 @@ class MangaDownloadManager(
     suspend fun downloadChapters(manga: Manga, chapters: List<Chapter>, autoStart: Boolean = true) {
         if (chapters.isEmpty()) return
         val source = sourceManager.get(manga.source) as? HttpSource ?: return
-        withContext(Dispatchers.IO) {
-            // Skip queued IDs before legacy/SAF resolution, not only inside queueChapters.
-            // Repeated taps and large chapter selections must not rescan queued files.
+        // Reserve before any storage work or restoration. Concurrent taps share
+        // the same reservation and the UI can acknowledge the first tap immediately.
+        val reserved = synchronized(enqueueLock) {
             val queuedIds = queueState.value.mapTo(hashSetOf()) { it.chapter.id }
-            val candidates = chapters.filterNot { it.id in queuedIds }.distinctBy { it.id }
-            val missing = cache.findMissingChapters(manga, candidates, source)
-            downloader.queueChapters(manga, missing, autoStart)
+            val candidates = chapters.distinctBy { it.id }.filterNot {
+                it.id in queuedIds || it.id in _pendingDownloadIds.value
+            }
+            if (candidates.isNotEmpty()) {
+                _pendingDownloadIds.value = _pendingDownloadIds.value + candidates.map { it.id }
+            }
+            candidates
+        }
+        if (reserved.isEmpty()) return
+        try {
+            withContext(Dispatchers.IO) {
+                downloader.awaitRestoration()
+                val queuedIds = queueState.value.mapTo(hashSetOf()) { it.chapter.id }
+                val candidates = reserved.filterNot { it.id in queuedIds }
+                val missing = cache.findMissingChapters(manga, candidates, source)
+                downloader.queueChapters(manga, missing, autoStart)
+            }
+        } finally {
+            synchronized(enqueueLock) {
+                _pendingDownloadIds.value = _pendingDownloadIds.value - reserved.map { it.id }.toSet()
+            }
         }
     }
 
