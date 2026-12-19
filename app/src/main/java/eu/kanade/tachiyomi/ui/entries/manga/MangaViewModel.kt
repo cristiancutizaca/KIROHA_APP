@@ -72,7 +72,6 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
@@ -357,12 +356,24 @@ class MangaViewModel(
                 logcat(LogPriority.WARN, error)
             }
 
+            val resultMutex = Mutex()
+            var replacePreview = onDemand
             suspend fun push(pair: Pair<String, List<eu.kanade.tachiyomi.source.model.SManga>>) {
                 val related = RelatedManga.Success.fromPair(pair) { mangas ->
-                    mangas.map { it.toDomainManga(source.id) }
+                    mangas.filter { it.url.isNotBlank() && it.url != entry.manga.url }
+                        .distinctBy { it.url }
+                        .map { it.toDomainManga(source.id) }
                 }
-                updateSuccessState { current ->
-                    current.copy(relatedMangaCollection = current.relatedMangaCollection.orEmpty() + related)
+                if (related.isEmpty) return
+                // Serialize concurrent source callbacks so the first fresh group replaces
+                // the preview exactly once and subsequent groups cannot restore stale rows.
+                resultMutex.withLock {
+                    val replace = replacePreview
+                    replacePreview = false
+                    updateSuccessState { current ->
+                        val previous = if (replace) emptyList() else current.relatedMangaCollection.orEmpty()
+                        current.copy(relatedMangaCollection = previous + related)
+                    }
                 }
             }
 
@@ -376,34 +387,9 @@ class MangaViewModel(
                                 source.getRelatedMangaListByExtension(entry.manga.toSManga()) { pair, _ -> push(pair) }
                             }
                         }
-                        // For older extensions, reuse relevant local favorites without
-                        // touching the active remote search. Full search remains explicit.
-                        if (!source.disableRelatedMangas && successState?.relatedMangaCollection.isNullOrEmpty()) {
-                            val tags = entry.manga.genre.orEmpty().map { it.lowercase() }.toSet()
-                            if (tags.isNotEmpty()) {
-                                val matches = withTimeoutOrNull(5_000L) {
-                                    mangaRepository.getMangaFavoritesBySourceId(source.id).first()
-                                        .asSequence()
-                                        .filter { it.url != entry.manga.url }
-                                        .map { candidate ->
-                                            candidate to candidate.genre.orEmpty().count { it.lowercase() in tags }
-                                        }
-                                        .filter { it.second > 0 }
-                                        .sortedByDescending { it.second }
-                                        .take(24)
-                                        .map { it.first }
-                                        .toList()
-                                }.orEmpty()
-                                if (matches.isNotEmpty()) {
-                                    updateSuccessState { current ->
-                                        current.copy(
-                                            relatedMangaCollection = current.relatedMangaCollection.orEmpty() +
-                                                RelatedManga.Success(entry.manga.title, matches),
-                                        )
-                                    }
-                                }
-                            }
-                        }
+                        // Do not present arbitrary saved titles as source recommendations.
+                        // Sources without native suggestions keep the explicit suggestions action;
+                        // automatic keyword requests could reset an active browsing cursor.
                     } else if (!nativeOnly) {
                         withTimeoutOrNull(30_000L) {
                             source.getRelatedMangaList(entry.manga.toSManga(), ::exceptionHandler) { pair, _ ->
@@ -1656,17 +1642,12 @@ sealed interface RelatedManga {
         }
 
         internal fun List<RelatedManga>.removeDuplicates(manga: Manga): List<RelatedManga> {
-            val mangaHashes = HashSet<Int>().apply { add(manga.url.hashCode()) }
+            val seenManga = hashSetOf(manga.source to manga.url)
 
             return map { relatedManga ->
                 if (relatedManga is Success) {
                     val stripedList = relatedManga.mangaList.mapNotNull {
-                        if (!mangaHashes.contains(it.url.hashCode())) {
-                            mangaHashes.add(it.url.hashCode())
-                            it
-                        } else {
-                            null
-                        }
+                        it.takeIf { candidate -> seenManga.add(candidate.source to candidate.url) }
                     }
                     Success(
                         relatedManga.keyword,
